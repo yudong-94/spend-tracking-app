@@ -22,6 +22,30 @@ const compactUSD = new Intl.NumberFormat(undefined, {
   currency: "USD",
   notation: "compact",
 });
+const chartTitle = "text-sm font-medium text-slate-700";
+const chartInset = "rounded-lg border border-slate-200 bg-white p-4 sm:p-5";
+const chartAxis = {
+  axisLine: false,
+  tickLine: false,
+  tickMargin: 8,
+  tick: { fill: "#475569", fontSize: 12 },
+};
+const chartGrid = { stroke: COL.grid, strokeDasharray: "3 3" };
+const chartTooltip = {
+  formatter: (value: number | string) => fmtUSD(Number(value), 2),
+  cursor: { fill: "#f1f5f9" },
+  contentStyle: {
+    backgroundColor: "#fff",
+    border: "1px solid #e2e8f0",
+    borderRadius: 8,
+    color: "#0f172a",
+    fontSize: 12,
+    padding: "6px 10px",
+  },
+  itemStyle: { color: "#334155" },
+};
+const chartBarRadius: [number, number, number, number] = [4, 4, 4, 4];
+const formatChartAxis = (value: number) => compactUSD.format(value);
 
 const normalizeCategory = (value?: string | null) => {
   const trimmed = (value ?? "").trim();
@@ -49,14 +73,15 @@ function KPIRow({ summary }: { summary: Summary | null }) {
 function CategoryChart({
   title,
   data,
-  color,
+  kind,
   onCategoryClick,
 }: {
   title: string;
   data: CatAmt[];
-  color: string;
+  kind: "income" | "expense";
   onCategoryClick?: (category: string) => void;
 }) {
+  const color = COL[kind];
   type ChartDatum = CatAmt & { isAggregate?: boolean };
   type NormalizedRow = { label: string; amount: number; rawCategory: string; isAggregate: boolean };
   // Prepare data: sort desc, cap to top N, group the rest as "Other"
@@ -67,8 +92,6 @@ function CategoryChart({
     sorted.length > MAX_BARS
       ? [...sorted.slice(0, MAX_BARS - 1), { category: "Other", amount: othersTotal, isAggregate: true }]
       : sorted;
-  const shownCount = chartData.length;
-  // Category labels on the left; compute a reasonable width and height
   const normalizedData: NormalizedRow[] = chartData.map((item) => {
     const normalized = normalizeCategory(item.category);
     const isAggregate = Boolean(item.isAggregate);
@@ -77,54 +100,45 @@ function CategoryChart({
   });
   const maxLabelLen = Math.max(0, ...normalizedData.map((x) => x.label.length));
   const yCatWidth = Math.max(90, Math.min(260, Math.round(maxLabelLen * 7.2 + 16)));
-  const containerHeight = Math.max(260, Math.min(560, 28 * shownCount + 40));
+  const containerHeight = Math.max(108, 28 * normalizedData.length + 38);
   const maxAmount = Math.max(0, ...normalizedData.map((x) => x.amount));
-  const chartRows = normalizedData.map((row) => ({
-    ...row,
-    name: row.label,
-  }));
   const handleRowClick = (row: NormalizedRow) => {
     if (!onCategoryClick || row.isAggregate) return;
     onCategoryClick(row.rawCategory);
   };
   return (
-    <div className="p-4 rounded-lg border bg-white">
-      <h3 className="font-medium mb-2">{title}</h3>
+    <figure className={chartInset}>
+      <figcaption className={chartTitle}>{title}</figcaption>
       {normalizedData.length === 0 ? (
-        <div className="text-sm text-neutral-500">No data yet.</div>
+        <p className="mt-2 text-sm text-slate-500">No data yet.</p>
       ) : (
         <>
-          <div className="hidden md:block" style={{ height: containerHeight }}>
+          <div className="mt-3 hidden md:block" style={{ height: containerHeight }}>
             <ResponsiveContainer width="100%" height="100%">
               <BarChart
                 layout="vertical"
-                data={chartRows}
-                margin={{ left: 16, right: 16, top: 8, bottom: 8 }}
+                data={normalizedData}
+                margin={{ left: 0, right: 16, top: 4, bottom: 4 }}
               >
-                <CartesianGrid strokeDasharray="3 3" />
-                <XAxis type="number" tickFormatter={(v: number) => fmtUSD(Number(v))} />
-                <YAxis type="category" dataKey="name" width={yCatWidth} tick={{ fontSize: 12 }} />
-                <Tooltip
-                  formatter={(value: number | string) =>
-                    fmtUSD(typeof value === "number" ? value : Number(value))
-                  }
-                />
+                <CartesianGrid {...chartGrid} horizontal={false} />
+                <XAxis {...chartAxis} type="number" tickFormatter={formatChartAxis} />
+                <YAxis {...chartAxis} type="category" dataKey="label" width={yCatWidth} interval={0} />
+                <Tooltip {...chartTooltip} />
                 <Bar
                   dataKey="amount"
+                  name={kind === "expense" ? "Spending" : "Income"}
                   fill={color}
-                  radius={[0, 4, 4, 0]}
+                  radius={chartBarRadius}
+                  maxBarSize={18}
                   cursor={onCategoryClick ? "pointer" : undefined}
-                  onClick={(barData: { payload?: (typeof chartRows)[number] }) => {
-                    if (!onCategoryClick) return;
-                    const payload = barData?.payload;
-                    if (!payload || payload.isAggregate) return;
-                    onCategoryClick(payload.rawCategory);
+                  onClick={({ payload }: { payload?: NormalizedRow }) => {
+                    if (payload) handleRowClick(payload);
                   }}
                 />
               </BarChart>
             </ResponsiveContainer>
           </div>
-          <div className="md:hidden">
+          <div className="mt-3 md:hidden">
             <ul className="space-y-3">
               {normalizedData.map((row, idx) => {
                 const pct = maxAmount > 0 ? Math.min(100, (row.amount / maxAmount) * 100) : 0;
@@ -132,17 +146,17 @@ function CategoryChart({
                   <li key={`${row.label.toLowerCase().replace(/\s+/g, "-")}-${idx}`}>
                     <button
                       type="button"
-                      className={`w-full space-y-1 text-left ${onCategoryClick && !row.isAggregate ? "cursor-pointer" : "cursor-default"}`}
+                      className="w-full space-y-1 rounded text-left focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-slate-500"
                       onClick={() => handleRowClick(row)}
                       disabled={!onCategoryClick || row.isAggregate}
                     >
                       <div className="flex items-baseline justify-between text-sm">
                         <span className="text-slate-600">{row.label}</span>
                         <span className="font-medium tabular-nums text-slate-700">
-                          {fmtUSD(row.amount)}
+                          {fmtUSD(row.amount, 2)}
                         </span>
                       </div>
-                      <div className="h-2 w-full overflow-hidden rounded bg-slate-200">
+                      <div className="h-2 w-full overflow-hidden rounded bg-slate-100">
                         <div
                           aria-hidden="true"
                           className="h-full rounded"
@@ -157,7 +171,7 @@ function CategoryChart({
           </div>
         </>
       )}
-    </div>
+    </figure>
   );
 }
 
@@ -258,8 +272,8 @@ export default function Dashboard() {
     <div className="space-y-8">
       <PageHeader lastUpdated={lastSyncAt ?? null} onRefresh={onRefresh} isRefreshing={isRefreshing} />
 
-      <section className="rounded-lg border bg-white p-4 sm:p-5">
-        <h2 className="text-sm font-medium text-slate-700">Spending this month</h2>
+      <section className={chartInset}>
+        <h2 className={chartTitle}>Spending this month</h2>
         {isLoading && !lastSyncAt ? (
           <p role="status" className="mt-2 text-sm text-slate-500">Loading spending…</p>
         ) : (
@@ -305,18 +319,23 @@ export default function Dashboard() {
           </>
         )}
         {hasHistory && (
-          <figure className="mt-5 border-t pt-4">
-            <figcaption className="text-sm font-medium text-slate-700">Spending over six months</figcaption>
-            <div className="mt-2 h-40">
+          <figure className="mt-5 border-t border-slate-200 pt-4">
+            <figcaption className={chartTitle}>Spending over six months</figcaption>
+            <div className="mt-3 h-40">
               <ResponsiveContainer width="100%" height="100%">
-                <BarChart data={trend} margin={{ left: 0, right: 8, top: 4, bottom: 0 }}>
-                  <CartesianGrid vertical={false} strokeDasharray="3 3" />
-                  <XAxis dataKey="label" tick={{ fontSize: 12 }} tickLine={false} />
-                  <YAxis width={48} tickFormatter={(value: number) => compactUSD.format(value)} tick={{ fontSize: 11 }} />
-                  <Tooltip formatter={(value: number | string) => fmtUSD(Number(value), 2)} />
-                  <Bar dataKey="amount" name="Spent" radius={[4, 4, 0, 0]} maxBarSize={44}>
+                <BarChart data={trend} margin={{ left: 0, right: 16, top: 4, bottom: 4 }}>
+                  <CartesianGrid {...chartGrid} vertical={false} />
+                  <XAxis {...chartAxis} dataKey="label" interval={0} />
+                  <YAxis {...chartAxis} width={56} tickFormatter={formatChartAxis} />
+                  <Tooltip {...chartTooltip} />
+                  <Bar dataKey="amount" name="Spending" fill={COL.expense} radius={chartBarRadius} maxBarSize={40}>
                     {trend.map((point) => (
-                      <Cell key={point.month} fill={point.partial ? "#fb7185" : "#475569"} />
+                      <Cell
+                        key={point.month}
+                        fillOpacity={point.partial ? 0.3 : 1}
+                        stroke={point.partial ? COL.expense : undefined}
+                        strokeDasharray={point.partial ? "3 2" : undefined}
+                      />
                     ))}
                   </Bar>
                 </BarChart>
@@ -337,7 +356,7 @@ export default function Dashboard() {
       <CategoryChart
         title="Spending by category this month"
         data={mExpenseCats}
-        color={COL.expense}
+        kind="expense"
         onCategoryClick={(category) =>
           openCategoryTransactions(category, "expense", { ...m, label: "This Month to Date" })
         }
@@ -353,7 +372,7 @@ export default function Dashboard() {
           <CategoryChart
             title="Income by category this month"
             data={mIncomeCats}
-            color={COL.income}
+            kind="income"
             onCategoryClick={(category) =>
               openCategoryTransactions(category, "income", { ...m, label: "This Month to Date" })
             }
@@ -364,7 +383,7 @@ export default function Dashboard() {
             <CategoryChart
               title="Income by category this year"
               data={yIncomeCats}
-              color={COL.income}
+              kind="income"
               onCategoryClick={(category) =>
                 openCategoryTransactions(category, "income", { ...y, label: "Year to Date" })
               }
@@ -372,7 +391,7 @@ export default function Dashboard() {
             <CategoryChart
               title="Spending by category this year"
               data={yExpenseCats}
-              color={COL.expense}
+              kind="expense"
               onCategoryClick={(category) =>
                 openCategoryTransactions(category, "expense", { ...y, label: "Year to Date" })
               }
