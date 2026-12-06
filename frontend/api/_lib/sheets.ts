@@ -134,12 +134,16 @@ async function readRowsForUpdate(sheetName: string, id: string): Promise<RowLook
   return { headers, rows, foundIndex, existing };
 }
 
-async function updateRowByIdInternal(sheetName: string, id: string, patch: Partial<SheetRowObject>) {
+type RowPatch = SheetRowObject | ((existing: SheetRowObject) => SheetRowObject);
+
+async function updateRowByIdInternal(sheetName: string, id: string, patch: RowPatch, extraHeader?: string) {
   const { sheets, spreadsheetId } = await getSheetsClient();
   const { headers, foundIndex, existing } = await readRowsForUpdate(sheetName, id);
   if (foundIndex === -1 || !existing) throw new Error("not_found");
+  const changes = typeof patch === "function" ? patch(existing) : patch;
+  if (typeof patch === "function" && Object.keys(changes).length === 0) return existing;
   const now = new Date();
-  const updated: SheetRowObject = { ...existing, ...patch };
+  const updated: SheetRowObject = { ...existing, ...changes };
   // Ensure ID preserved and timestamps handled
   updated["ID"] = id;
   updated["Updated At"] = now.toLocaleString();
@@ -147,14 +151,30 @@ async function updateRowByIdInternal(sheetName: string, id: string, patch: Parti
   if (!updated["Created At"]) updated["Created At"] = existing["Created At"] || now.toLocaleString();
 
   // Map to header order for the update
+  const addHeader = extraHeader && extraHeader in changes && !headers.includes(extraHeader);
+  if (addHeader) headers.push(extraHeader);
   const values = headers.map((h) => updated[h] ?? "");
   const rowNumber = foundIndex + 2; // +2 because header is row 1 and we started at A2
-  await sheets.spreadsheets.values.update({
-    spreadsheetId,
-    range: `${sheetName}!A${rowNumber}`,
-    valueInputOption: "USER_ENTERED",
-    requestBody: { values: [values] },
-  });
+  const range = `${sheetName}!A${rowNumber}`;
+  if (addHeader) {
+    await sheets.spreadsheets.values.batchUpdate({
+      spreadsheetId,
+      requestBody: {
+        valueInputOption: "USER_ENTERED",
+        data: [
+          { range: `${sheetName}!A1`, values: [headers] },
+          { range, values: [values] },
+        ],
+      },
+    });
+  } else {
+    await sheets.spreadsheets.values.update({
+      spreadsheetId,
+      range,
+      valueInputOption: "USER_ENTERED",
+      requestBody: { values: [values] },
+    });
+  }
 
   return updated;
 }
@@ -165,8 +185,13 @@ export async function updateRowById(id: string, patch: Partial<SheetRowObject>) 
   return updateRowByIdInternal(sheetName, id, patch);
 }
 
-export async function updateRowByIdInSheet(sheetName: string, id: string, patch: Partial<SheetRowObject>) {
-  return updateRowByIdInternal(sheetName, id, patch);
+export async function updateRowByIdInSheet(
+  sheetName: string,
+  id: string,
+  patch: RowPatch,
+  extraHeader?: string,
+) {
+  return updateRowByIdInternal(sheetName, id, patch, extraHeader);
 }
 
 /** Delete a row from the Transactions sheet by `ID`. */
