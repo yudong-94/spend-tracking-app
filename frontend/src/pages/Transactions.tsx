@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { ArrowUpDown, ChevronUp, ChevronDown, X } from "lucide-react";
-import { Link } from "react-router-dom";
+import { Link, useSearchParams } from "react-router-dom";
 import { useDataCache, Tx } from "@/state/data-cache";
 import PageHeader from "@/components/PageHeader";
 import CategorySelect from "@/components/CategorySelect";
@@ -52,6 +52,16 @@ const isValidIsoDate = (value: string) => {
 };
 
 export default function TransactionsPage() {
+  const [searchParams] = useSearchParams();
+  const [categoryLink] = useState(() => {
+    const type = parseTypeValue(searchParams.get("type") ?? "");
+    const category = searchParams.get("category");
+    const start = searchParams.get("start") ?? "";
+    const end = searchParams.get("end") ?? "";
+    return type && category !== null
+      ? { type, category, start: isValidIsoDate(start) ? start : "", end: isValidIsoDate(end) ? end : "" }
+      : null;
+  });
   const {
     txns: rows,
     isLoading: loading,
@@ -66,10 +76,10 @@ export default function TransactionsPage() {
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [lastUpdated, setLastUpdated] = useState<number | null>(null);
   const [q, setQ] = useState("");
-  const [type, setType] = useState<"" | "income" | "expense">("");
-  const [categories, setCategories] = useState<string[]>([]);
-  const [start, setStart] = useState("");
-  const [end, setEnd] = useState("");
+  const [type, setType] = useState<"" | "income" | "expense">(categoryLink?.type ?? "");
+  const [categories, setCategories] = useState<string[]>(categoryLink ? [categoryLink.category] : []);
+  const [start, setStart] = useState(categoryLink?.start ?? "");
+  const [end, setEnd] = useState(categoryLink?.end ?? "");
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(50);
   const [sortBy, setSortBy] = useState<
@@ -103,7 +113,7 @@ export default function TransactionsPage() {
   };
   const [saving, setSaving] = useState(false);
   const [deletingId, setDeletingId] = useState<string | null>(null);
-  const [quickRange, setQuickRange] = useState<QuickRangeKey | "custom">("all");
+  const [quickRange, setQuickRange] = useState<QuickRangeKey | "custom">(categoryLink ? "custom" : "all");
   const [showRecurringOnly, setShowRecurringOnly] = useState(false);
   const [activeSubscriptionId, setActiveSubscriptionId] = useState<string | null>(null);
   const [subEdit, setSubEdit] = useState<SubscriptionEditState | null>(null);
@@ -324,6 +334,7 @@ export default function TransactionsPage() {
       if (s.pageSize && [25, 50, 100, 200].includes(Number(s.pageSize))) {
         setPageSize(Number(s.pageSize));
       }
+      if (categoryLink) return;
       if (isQuickRangeKey(s.quickRange)) {
         const range = computeQuickRange(s.quickRange);
         setQuickRange(s.quickRange);
@@ -338,8 +349,9 @@ export default function TransactionsPage() {
     } catch (error) {
       console.debug("Unable to load transactions table state", error);
     }
-  }, []);
+  }, [categoryLink]);
   useEffect(() => {
+    if (categoryLink) return;
     try {
       localStorage.setItem(
         LS_KEY,
@@ -356,7 +368,7 @@ export default function TransactionsPage() {
     } catch (error) {
       console.debug("Unable to persist transactions table state", error);
     }
-  }, [sortBy, sortDir, pageSize, start, end, quickRange, showRecurringOnly]);
+  }, [categoryLink, sortBy, sortDir, pageSize, start, end, quickRange, showRecurringOnly]);
 
   const applyQuickRange = (key: QuickRangeKey) => {
     const { start: nextStart, end: nextEnd } = computeQuickRange(key);

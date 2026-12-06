@@ -277,6 +277,10 @@ export type Benefit = {
   validPeriodStart: string;
   validPeriodEnd: string;
   used: boolean;
+  usageHistory?: {
+    trackedFrom: string;
+    redemptions: Record<string, { date: string; amount: number }>;
+  };
   creditCard?: string;
   createdAt?: string;
   updatedAt?: string;
