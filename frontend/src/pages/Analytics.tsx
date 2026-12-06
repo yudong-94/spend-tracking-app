@@ -22,9 +22,13 @@ import ComparisonTab from "@/components/ComparisonTab";
 import {
   QUICK_RANGE_OPTIONS,
   computeQuickRange,
+  formatDateRange,
+  getMonthBounds,
+  toDateInputValue,
   isQuickRangeKey,
   type QuickRangeKey,
 } from "@/lib/date-range";
+import { getMonthlyComparison } from "@/lib/monthly-comparison";
 
 // Tooltip for savings rate charts
 type SavingsTooltipPayload = Array<{ value?: number | string }>;
@@ -118,8 +122,22 @@ const getCategoryChartSizing = (rows: CategoryRow[]) => {
 
 type Tab = "monthly" | "annual" | "breakdown" | "compare";
 
+const savingsRate = (totals: { income: number; net: number }) =>
+  totals.income > 0 ? totals.net / totals.income : null;
+
+const formatRate = (rate: number | null) => rate == null ? "—" : percentFormatter(rate);
+
+function Metric({ label, value, color = "text-slate-900" }: { label: string; value: string; color?: string }) {
+  return (
+    <div className="rounded-lg border bg-white p-3">
+      <div className="text-xs text-slate-500">{label}</div>
+      <div className={`text-lg font-semibold tabular-nums ${color}`}>{value}</div>
+    </div>
+  );
+}
+
 export default function Analytics() {
-  const { txns: all, getCategories, refresh } = useDataCache();
+  const { txns: all, getCategories, refresh, isLoading, lastSyncAt } = useDataCache();
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [lastUpdated, setLastUpdated] = useState<number | null>(null);
   const [start, setStart] = useState<string>("");
@@ -214,7 +232,11 @@ export default function Analytics() {
     });
   }, [all, start, end, categories]);
 
-  const series: Point[] = useMemo<Point[]>(() => {
+  const today = new Date();
+  const todayISO = toDateInputValue(today);
+  const cutoffISO = end && end < todayISO ? end : todayISO;
+  const series: Point[] = useMemo(() => {
+    if (filtered.length === 0) return [];
     const by = new Map<string, Point>();
     for (const r of filtered as Tx[]) {
       const key = ym(r.date);
@@ -224,8 +246,18 @@ export default function Analytics() {
       p.net = p.income - p.expense;
       by.set(key, p);
     }
-    return [...by.values()].sort((a, b) => a.month.localeCompare(b.month));
-  }, [filtered]);
+    const months = [...by.keys()].sort();
+    const firstMonth = new Date(`${months[0]}-01T00:00:00`);
+    const chartEnd = ym(cutoffISO);
+    const lastMonth = chartEnd > months[months.length - 1] ? chartEnd : months[months.length - 1];
+    const lastDate = new Date(`${lastMonth}-01T00:00:00`);
+    const count = (lastDate.getFullYear() - firstMonth.getFullYear()) * 12
+      + lastDate.getMonth() - firstMonth.getMonth() + 1;
+    return Array.from({ length: count }, (_, offset) => {
+      const month = ym(getMonthBounds(firstMonth, offset).start);
+      return by.get(month) ?? { month, income: 0, expense: 0, net: 0 };
+    });
+  }, [filtered, cutoffISO]);
 
   const hasIncomeData = useMemo(() => series.some((p) => p.income > 0), [series]);
   const hasExpenseData = useMemo(() => series.some((p) => p.expense > 0), [series]);
@@ -255,59 +287,15 @@ export default function Analytics() {
     [series],
   );
 
-  // KPI comparisons: vs last month and vs 12‑mo avg
-  const kpiCompare = useMemo(() => {
-    const n = series.length;
-    if (n === 0) return null;
-    const cur = series[n - 1];
-    const prev = n >= 2 ? series[n - 2] : undefined;
-    const tail = n >= 2 ? series.slice(Math.max(0, n - 13), n - 1) : [];
-    const avg = tail.length
-      ? {
-          income: tail.reduce((s, p) => s + (p.income || 0), 0) / tail.length,
-          expense: tail.reduce((s, p) => s + (p.expense || 0), 0) / tail.length,
-          net: tail.reduce((s, p) => s + (p.net || 0), 0) / tail.length,
-        }
-      : undefined;
-
-    const rate = (p?: { income: number; net: number } | null) =>
-      p && p.income > 0 ? p.net / p.income : null;
-
-    const mk = (now: number, base?: number | null) => {
-      if (base == null) return { diff: null as number | null, pct: null as number | null };
-      const diff = now - base;
-      const pct = base !== 0 ? diff / base : null;
-      return { diff, pct };
-    };
-
-    const rateComparison = (base?: { income: number; net: number } | null) => {
-      const currentRate = rate(cur);
-      const baseRate = rate(base);
-      return currentRate != null && baseRate != null ? mk(currentRate, baseRate) : null;
-    };
-
-    return {
-      current: cur,
-      prev,
-      avg,
-      vsLast: prev
-        ? {
-            income: mk(cur.income, prev.income),
-            expense: mk(cur.expense, prev.expense),
-            net: mk(cur.net, prev.net),
-            rate: rateComparison(prev),
-          }
-        : null,
-      vsAvg12: avg
-        ? {
-            income: mk(cur.income, avg.income),
-            expense: mk(cur.expense, avg.expense),
-            net: mk(cur.net, avg.net),
-            rate: rateComparison(avg),
-          }
-        : null,
-    } as const;
-  }, [series]);
+  const comparison = tab === "monthly" || tab === "annual"
+    ? getMonthlyComparison(
+        all,
+        categories,
+        new Date(`${cutoffISO}T00:00:00`),
+        tab,
+        today,
+      )
+    : null;
 
   // Category breakdowns based on current filters
   const incomeCats = useMemo(() => {
@@ -640,121 +628,63 @@ export default function Analytics() {
         </div>
       ) : null}
 
-      {/* KPI cards with comparisons (Monthly: vs last month, Annual: vs 12‑mo avg) */}
-      {(tab === "monthly" || tab === "annual") && (
-        <section className="grid gap-3 sm:grid-cols-4">
-          {(() => {
-            if (!kpiCompare) return null;
-            const cur = kpiCompare.current;
-            const base = tab === "monthly" ? kpiCompare.prev : kpiCompare.avg;
-            const vs = tab === "monthly" ? kpiCompare.vsLast : kpiCompare.vsAvg12;
-            const label = tab === "monthly" ? "Current vs last month" : "Current vs 12‑mo avg";
-
-            const tipIncome =
-              tab === "monthly"
-                ? "Income comparison with last month. % change = (this − last) ÷ last. Uses current filters."
-                : "Income compared to the average of the last 12 complete months (excludes current). % change = (this − avg) ÷ avg.";
-            const tipExpense = tipIncome.replace("Income", "Expense");
-            const tipNet =
-              tab === "monthly"
-                ? "Net (income − expense) vs last month. % change = (this − last) ÷ last."
-                : "Net (income − expense) vs 12‑mo average. % change = (this − avg) ÷ avg.";
-            const tipRate =
-              tab === "monthly"
-                ? "Savings rate = net ÷ income. Shows difference in percentage points vs last month. If income is 0, rate is not defined."
-                : "Savings rate = net ÷ income. Shows difference in percentage points vs 12‑mo average (excludes current). If income is 0, rate is not defined.";
-
-            const renderPct = (pct: number | null, positiveGood = true) => {
-              if (pct == null) return <span className="text-slate-500">—</span>;
-              const cls = (positiveGood ? pct >= 0 : pct <= 0) ? "text-emerald-600" : "text-rose-600";
-              return <span className={cls}>{percentFormatter(pct)}</span>;
-            };
-            const fmtPP = (diff: number | null) => {
-              if (diff == null) return <span className="text-slate-500">—</span>;
-              const sign = diff > 0 ? "+" : diff < 0 ? "−" : "";
-              const val = Math.abs(Math.round(diff * 100)).toLocaleString();
-              const cls = diff >= 0 ? "text-emerald-600" : diff < 0 ? "text-rose-600" : "text-slate-600";
-              return <span className={cls}>{`${sign}${val}pp`}</span>;
-            };
-            const rateVal = (p: Point | { income: number; net: number } | undefined) =>
-              p && p.income > 0 ? p.net / p.income : null;
-
-            return (
+      {comparison && (
+        <section className="space-y-3">
+          <h3 className="text-sm font-medium text-slate-700">Selected period totals</h3>
+          <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+            <Metric label="Income" value={fmtUSD(totals.totalIncome)} color="text-emerald-600" />
+            <Metric label="Expense" value={fmtUSD(totals.totalExpense)} color="text-rose-600" />
+            <Metric label="Net" value={fmtUSD(totals.net)} color={totals.net < 0 ? "text-rose-600" : "text-emerald-600"} />
+            <Metric label="Savings rate" value={formatRate(periodRate)} />
+          </div>
+          <div className="rounded-lg border bg-white p-3">
+            <h3 className="text-sm font-medium text-slate-900">
+              {tab === "monthly" ? "Month-to-date comparison" : "Latest complete month vs. monthly average"}
+            </h3>
+            {isLoading && !lastSyncAt ? (
+              <p role="status" className="mt-1 text-xs text-slate-600">Loading comparison…</p>
+            ) : comparison.baseline && comparison.currentTotals && comparison.baselineTotals ? (
               <>
-                {/* Income */}
-                {hasIncomeData ? (
-                  <div className="rounded-lg border bg-white p-3">
-                    <div className="text-xs text-slate-500 flex items-center gap-1">
-                      <span>Income</span>
-                      <TooltipInfo text={tipIncome} />
-                    </div>
-                    <div className="text-lg font-semibold text-emerald-600">{fmtUSD(totals.totalIncome)}</div>
-                    <div className="text-xs text-slate-600 mt-1">
-                      {label}: {fmtUSD(cur.income)} vs. {base ? fmtUSD(base.income) : "—"} (
-                      {renderPct(vs?.income.pct ?? null, true)})
-                    </div>
-                  </div>
-                ) : null}
-
-                {/* Expense */}
-                {hasExpenseData ? (
-                  <div className="rounded-lg border bg-white p-3">
-                    <div className="text-xs text-slate-500 flex items-center gap-1">
-                      <span>Expense</span>
-                      <TooltipInfo text={tipExpense} />
-                    </div>
-                    <div className="text-lg font-semibold text-rose-600">{fmtUSD(totals.totalExpense)}</div>
-                    <div className="text-xs text-slate-600 mt-1">
-                      {label}: {fmtUSD(cur.expense)} vs. {base ? fmtUSD(base.expense) : "—"} (
-                      {renderPct(vs?.expense.pct ?? null, false)})
-                    </div>
-                  </div>
-                ) : null}
-
-                {/* Net */}
-                {(hasIncomeData || hasExpenseData) ? (
-                  <div className="rounded-lg border bg-white p-3">
-                    <div className="text-xs text-slate-500 flex items-center gap-1">
-                      <span>Net</span>
-                      <TooltipInfo text={tipNet} />
-                    </div>
-                    <div className={`text-lg font-semibold ${totals.net >= 0 ? "text-emerald-600" : "text-rose-600"}`}>
-                      {fmtUSD(totals.net)}
-                    </div>
-                    <div className="text-xs text-slate-600 mt-1">
-                      {label}: {fmtUSD(cur.net)} vs. {base ? fmtUSD(base.net) : "—"} (
-                      {renderPct(vs?.net.pct ?? null, true)})
-                    </div>
-                  </div>
-                ) : null}
-
-                {/* Savings rate */}
-                {hasIncomeData ? (
-                  <div className="rounded-lg border bg-white p-3">
-                    <div className="text-xs text-slate-500 flex items-center gap-1">
-                      <span>Savings rate</span>
-                      <TooltipInfo text={tipRate} />
-                    </div>
-                    {(() => {
-                      const curR = rateVal(cur);
-                      const baseR = base ? rateVal(base) : null;
-                      return (
-                        <>
-                          <div className={`text-lg font-semibold ${periodRate != null && periodRate >= 0 ? "text-emerald-600" : "text-rose-600"}`}>
-                            {periodRate == null ? "—" : percentFormatter(periodRate)}
-                          </div>
-                          <div className="text-xs text-slate-600 mt-1">
-                            {label}: {curR == null ? "—" : percentFormatter(curR)} vs. {baseR == null ? "—" : percentFormatter(baseR)} (
-                            {fmtPP(vs?.rate?.diff ?? null)})
-                          </div>
-                        </>
-                      );
-                    })()}
-                  </div>
-                ) : null}
+                <p className="mt-1 text-xs text-slate-600">
+                  {formatDateRange(comparison.current, true)} vs. {formatDateRange(comparison.baseline, true)}
+                  {tab === "annual" && ` (${comparison.months}-month average)`}
+                </p>
+                <div className="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-4">
+                  {(["income", "expense", "net", "savings rate"] as const).map((metric) => {
+                    const current = comparison.currentTotals;
+                    const baseline = comparison.baselineTotals;
+                    if (!current || !baseline) return null;
+                    const label = metric.charAt(0).toUpperCase() + metric.slice(1);
+                    const isRate = metric === "savings rate";
+                    const currentValue = isRate ? savingsRate(current) : current[metric];
+                    const baseValue = isRate ? savingsRate(baseline) : baseline[metric];
+                    const format = isRate ? formatRate : (value: number | null) => fmtUSD(value ?? 0);
+                    const diff = currentValue != null && baseValue != null ? currentValue - baseValue : null;
+                    const percentChange = diff !== null && baseValue ? diff / Math.abs(baseValue) : null;
+                    return (
+                      <div key={metric} className="text-sm">
+                        <p className="text-xs text-slate-500">{label}</p>
+                        <p className="tabular-nums">{format(currentValue)} vs. {format(baseValue)}</p>
+                        {diff !== null && (
+                          <p className="text-xs tabular-nums text-slate-600">
+                            {isRate
+                              ? `${diff > 0 ? "+" : ""}${(diff * 100).toFixed(1)} pp`
+                              : percentChange !== null
+                                ? `${diff > 0 ? "+" : ""}${percentFormatter(percentChange)}`
+                                : `${diff > 0 ? "+" : ""}${fmtUSD(diff, 2)}`}
+                          </p>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
               </>
-            );
-          })()}
+            ) : (
+              <p className="mt-1 text-xs text-slate-600">
+                No recorded history for {tab === "monthly" ? "the prior period" : "a monthly average"}.
+              </p>
+            )}
+          </div>
         </section>
       )}
 
@@ -1292,23 +1222,6 @@ export default function Analytics() {
       )}
       {tab === "compare" && <ComparisonTab />}
     </div>
-  );
-}
-
-// Collapsible mobile filter + tabs for Analytics
-function TooltipInfo({ text }: { text: string }) {
-  return (
-    <span className="relative group inline-flex">
-      <span
-        aria-label="Info"
-        className="inline-flex h-4 w-4 select-none items-center justify-center rounded-full border border-slate-300 text-[10px] leading-none text-slate-600 bg-white cursor-help"
-      >
-        i
-      </span>
-      <span className="absolute left-1/2 z-10 hidden -translate-x-1/2 whitespace-nowrap rounded border bg-white px-2 py-1 text-xs text-slate-700 shadow group-hover:block mt-1">
-        {text}
-      </span>
-    </span>
   );
 }
 

@@ -43,8 +43,40 @@ export function isQuickRangeKey(value: string | null | undefined): value is Quic
   return value === "all" || value === "this-month" || value === "last-30" || value === "ytd";
 }
 
-function toDateInputValue(date: Date): string {
+export function toDateInputValue(date: Date): string {
   const tzOffsetMs = date.getTimezoneOffset() * 60 * 1000;
   const local = new Date(date.getTime() - tzOffsetMs);
   return local.toISOString().slice(0, 10);
+}
+
+export function getMonthBounds(date: Date, offset = 0) {
+  return {
+    start: toDateInputValue(new Date(date.getFullYear(), date.getMonth() + offset, 1)),
+    end: toDateInputValue(new Date(date.getFullYear(), date.getMonth() + offset + 1, 0)),
+  };
+}
+
+export function getMonthToDateRanges(date: Date) {
+  const current = getMonthBounds(date);
+  const previous = getMonthBounds(date, -1);
+  const today = toDateInputValue(date);
+  const previousEnd = `${previous.start.slice(0, 7)}-${today.slice(8)}`;
+  return {
+    current: { start: current.start, end: today },
+    previous: { start: previous.start, end: previousEnd < previous.end ? previousEnd : previous.end },
+  };
+}
+
+const shortDate = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", timeZone: "UTC" });
+const datedYear = new Intl.DateTimeFormat(undefined, {
+  month: "short",
+  day: "numeric",
+  year: "numeric",
+  timeZone: "UTC",
+});
+
+export function formatDateRange({ start, end }: { start: string; end: string }, withYear = false) {
+  const formatter = withYear ? datedYear : shortDate;
+  const first = formatter.format(new Date(start));
+  return start === end ? first : `${first}–${formatter.format(new Date(end))}`;
 }

@@ -3,8 +3,9 @@ import { fmtUSD, fmtUSDSigned } from "@/lib/format";
 import { COL } from "@/lib/colors";
 import PageHeader from "@/components/PageHeader";
 import { useMemo, useState } from "react";
-import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, CartesianGrid } from "recharts";
+import { BarChart, Bar, Cell, XAxis, YAxis, Tooltip, ResponsiveContainer, CartesianGrid } from "recharts";
 import { X } from "lucide-react";
+import { computeQuickRange, formatDateRange, getMonthBounds, getMonthToDateRanges } from "@/lib/date-range";
 
 type Summary = { totalIncome: number; totalExpense: number; netCashFlow: number };
 type CatAmt = { category: string; amount: number };
@@ -15,20 +16,12 @@ type CategorySelection = {
   end: string;
   rangeLabel: string;
 };
-// (no fixed Y-axis width needed for vertical charts)
-
-const monthBounds = (d = new Date()) => {
-  const start = new Date(d.getFullYear(), d.getMonth(), 1).toISOString().slice(0, 10);
-  const end = new Date(d.getFullYear(), d.getMonth() + 1, 0).toISOString().slice(0, 10);
-  return { start, end };
-};
-
-const ytdBounds = () => {
-  const now = new Date();
-  const start = new Date(now.getFullYear(), 0, 1).toISOString().slice(0, 10);
-  const end = now.toISOString().slice(0, 10); // year-to-date (today)
-  return { start, end };
-};
+const monthName = new Intl.DateTimeFormat(undefined, { month: "short", timeZone: "UTC" });
+const compactUSD = new Intl.NumberFormat(undefined, {
+  style: "currency",
+  currency: "USD",
+  notation: "compact",
+});
 
 const normalizeCategory = (value?: string | null) => {
   const trimmed = (value ?? "").trim();
@@ -168,13 +161,36 @@ function CategoryChart({
   );
 }
 
+function biggestSpendingChange(current: CatAmt[], previous: CatAmt[], totalChange: number) {
+  const changes = new Map<string, number>();
+  for (const { category, amount } of current) {
+    const label = normalizeCategory(category);
+    changes.set(label, (changes.get(label) ?? 0) + Math.round(amount * 100));
+  }
+  for (const { category, amount } of previous) {
+    const label = normalizeCategory(category);
+    changes.set(label, (changes.get(label) ?? 0) - Math.round(amount * 100));
+  }
+
+  let biggest: { category: string; cents: number } | undefined;
+  for (const [category, cents] of changes) {
+    if (Math.sign(cents) === Math.sign(totalChange) && Math.abs(cents) > Math.abs(biggest?.cents ?? 0)) {
+      biggest = { category, cents };
+    }
+  }
+  return biggest;
+}
+
 export default function Dashboard() {
-  const { getSummary, getBreakdown, refresh, txns } = useDataCache();
+  const { getSummary, getBreakdown, refresh, txns, isLoading, lastSyncAt } = useDataCache();
   const [isRefreshing, setIsRefreshing] = useState(false);
-  const [lastUpdated, setLastUpdated] = useState<number | null>(null);
   const [selectedCategory, setSelectedCategory] = useState<CategorySelection | null>(null);
-  const m = monthBounds();
-  const y = ytdBounds();
+  const today = new Date();
+  const { current: m, previous } = getMonthToDateRanges(today);
+  const y = computeQuickRange("ytd");
+  const firstDate = txns.reduce((first, tx) => (!first || tx.date < first ? tx.date : first), "");
+  const hasHistory = Boolean(firstDate && firstDate <= m.end);
+  const canCompare = Boolean(firstDate && firstDate <= previous.end);
   const mSummary = getSummary(m.start, m.end);
   const mIncomeCats = getBreakdown("income", m.start, m.end);
   const mExpenseCats = getBreakdown("expense", m.start, m.end);
@@ -182,11 +198,29 @@ export default function Dashboard() {
   const yIncomeCats = getBreakdown("income", y.start, y.end);
   const yExpenseCats = getBreakdown("expense", y.start, y.end);
 
+  const previousSpending = getSummary(previous.start, previous.end).totalExpense;
+  const change = Math.round((mSummary.totalExpense - previousSpending) * 100) / 100;
+  const driver = canCompare && change
+    ? biggestSpendingChange(mExpenseCats, getBreakdown("expense", previous.start, previous.end), change)
+    : undefined;
+
+  const trend = Array.from({ length: 6 }, (_, index) => {
+    const month = getMonthBounds(today, index - 5);
+    const partial = index === 5;
+    const end = partial ? m.end : month.end;
+    const label = monthName.format(new Date(month.start));
+    return {
+      month: month.start,
+      label: partial ? `${label}*` : label,
+      amount: firstDate && firstDate <= end ? getSummary(month.start, end).totalExpense : null,
+      partial,
+    };
+  });
+
   async function onRefresh() {
     setIsRefreshing(true);
     try {
       await refresh();
-      setLastUpdated(Date.now());
     } finally {
       setIsRefreshing(false);
     }
@@ -222,70 +256,130 @@ export default function Dashboard() {
 
   return (
     <div className="space-y-8">
-      <PageHeader lastUpdated={lastUpdated} onRefresh={onRefresh} isRefreshing={isRefreshing} />
-      {/* This Month */}
-      <div className="space-y-4">
-        <h2 className="text-lg font-semibold">This Month</h2>
-        <KPIRow summary={mSummary} />
-        <section className="grid gap-6 lg:grid-cols-2">
+      <PageHeader lastUpdated={lastSyncAt ?? null} onRefresh={onRefresh} isRefreshing={isRefreshing} />
+
+      <section className="rounded-lg border bg-white p-4 sm:p-5">
+        <h2 className="text-sm font-medium text-slate-700">Spending this month</h2>
+        {isLoading && !lastSyncAt ? (
+          <p role="status" className="mt-2 text-sm text-slate-500">Loading spending…</p>
+        ) : (
+          <>
+            <p className="mt-1 text-3xl font-semibold tabular-nums text-slate-900">
+              {fmtUSD(mSummary.totalExpense, 2)}
+            </p>
+            {canCompare ? (
+              <div className="mt-1 text-sm text-slate-700">
+                <p>
+                  {change === 0
+                    ? "Same spending as this point last month"
+                    : `${fmtUSD(Math.abs(change), 2)} ${change > 0 ? "more" : "less"} than at this point last month`}
+                  <span className="ml-2 text-xs text-slate-500">
+                    {formatDateRange(m)} vs. {formatDateRange(previous)}
+                  </span>
+                </p>
+                {driver && (
+                  <p className="mt-1">
+                    Biggest {change > 0 ? "increase" : "decrease"} was{" "}
+                    <button
+                      type="button"
+                      className="font-medium text-slate-900 underline decoration-slate-400 underline-offset-2 hover:decoration-slate-900"
+                      onClick={() => openCategoryTransactions(
+                        driver.category,
+                        "expense",
+                        change > 0
+                          ? { ...m, label: "This Month to Date" }
+                          : { ...previous, label: "Same Period Last Month" },
+                      )}
+                    >
+                      {driver.category}
+                    </button>
+                    {" "}({driver.cents > 0 ? "+" : "−"}{fmtUSD(Math.abs(driver.cents) / 100, 2)}).
+                  </p>
+                )}
+              </div>
+            ) : (
+              <p className="mt-1 text-sm text-slate-500">
+                {hasHistory ? "No recorded history for the same period last month." : "No transactions recorded yet."}
+              </p>
+            )}
+          </>
+        )}
+        {hasHistory && (
+          <figure className="mt-5 border-t pt-4">
+            <figcaption className="text-sm font-medium text-slate-700">Spending over six months</figcaption>
+            <div className="mt-2 h-40">
+              <ResponsiveContainer width="100%" height="100%">
+                <BarChart data={trend} margin={{ left: 0, right: 8, top: 4, bottom: 0 }}>
+                  <CartesianGrid vertical={false} strokeDasharray="3 3" />
+                  <XAxis dataKey="label" tick={{ fontSize: 12 }} tickLine={false} />
+                  <YAxis width={48} tickFormatter={(value: number) => compactUSD.format(value)} tick={{ fontSize: 11 }} />
+                  <Tooltip formatter={(value: number | string) => fmtUSD(Number(value), 2)} />
+                  <Bar dataKey="amount" name="Spent" radius={[4, 4, 0, 0]} maxBarSize={44}>
+                    {trend.map((point) => (
+                      <Cell key={point.month} fill={point.partial ? "#fb7185" : "#475569"} />
+                    ))}
+                  </Bar>
+                </BarChart>
+              </ResponsiveContainer>
+            </div>
+            <p className="mt-1 text-xs text-slate-500">* Current month through {formatDateRange({ start: m.end, end: m.end })}</p>
+            <ul className="sr-only">
+              {trend.map((point) => (
+                <li key={point.month}>
+                  {point.label} {point.amount === null ? "No history" : fmtUSD(point.amount, 2)}
+                </li>
+              ))}
+            </ul>
+          </figure>
+        )}
+      </section>
+
+      <CategoryChart
+        title="Spending by category this month"
+        data={mExpenseCats}
+        color={COL.expense}
+        onCategoryClick={(category) =>
+          openCategoryTransactions(category, "expense", { ...m, label: "This Month to Date" })
+        }
+      />
+
+      <details className="rounded-lg border bg-white p-4">
+        <summary className="cursor-pointer text-sm font-medium text-slate-700">
+          Income and year-to-date details
+        </summary>
+        <div className="mt-4 space-y-4">
+          <h2 className="font-semibold">This Month</h2>
+          <KPIRow summary={mSummary} />
           <CategoryChart
-            title="Income by category (this month)"
+            title="Income by category this month"
             data={mIncomeCats}
             color={COL.income}
             onCategoryClick={(category) =>
-              openCategoryTransactions(category, "income", {
-                start: m.start,
-                end: m.end,
-                label: "This Month",
-              })
+              openCategoryTransactions(category, "income", { ...m, label: "This Month to Date" })
             }
           />
-          <CategoryChart
-            title="Expense by category (this month)"
-            data={mExpenseCats}
-            color={COL.expense}
-            onCategoryClick={(category) =>
-              openCategoryTransactions(category, "expense", {
-                start: m.start,
-                end: m.end,
-                label: "This Month",
-              })
-            }
-          />
-        </section>
-      </div>
-
-      {/* This Year (YTD) */}
-      <div className="space-y-4">
-        <h2 className="text-lg font-semibold">This Year</h2>
-        <KPIRow summary={ySummary} />
-        <section className="grid gap-6 lg:grid-cols-2">
-          <CategoryChart
-            title="Income by category (YTD)"
-            data={yIncomeCats}
-            color={COL.income}
-            onCategoryClick={(category) =>
-              openCategoryTransactions(category, "income", {
-                start: y.start,
-                end: y.end,
-                label: "Year to Date",
-              })
-            }
-          />
-          <CategoryChart
-            title="Expense by category (YTD)"
-            data={yExpenseCats}
-            color={COL.expense}
-            onCategoryClick={(category) =>
-              openCategoryTransactions(category, "expense", {
-                start: y.start,
-                end: y.end,
-                label: "Year to Date",
-              })
-            }
-          />
-        </section>
-      </div>
+          <h2 className="font-semibold">Year to Date</h2>
+          <KPIRow summary={ySummary} />
+          <div className="grid gap-4 lg:grid-cols-2">
+            <CategoryChart
+              title="Income by category this year"
+              data={yIncomeCats}
+              color={COL.income}
+              onCategoryClick={(category) =>
+                openCategoryTransactions(category, "income", { ...y, label: "Year to Date" })
+              }
+            />
+            <CategoryChart
+              title="Spending by category this year"
+              data={yExpenseCats}
+              color={COL.expense}
+              onCategoryClick={(category) =>
+                openCategoryTransactions(category, "expense", { ...y, label: "Year to Date" })
+              }
+            />
+          </div>
+        </div>
+      </details>
       {selectedCategory ? (
         <TransactionsModal
           selection={selectedCategory}

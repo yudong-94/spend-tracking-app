@@ -1,9 +1,10 @@
 // frontend/src/pages/AddTransaction.tsx
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { useDataCache } from "@/state/data-cache";
 import AmountCalculatorInput from "@/components/AmountCalculatorInput";
 import CategorySelect from "@/components/CategorySelect";
+import { toDateInputValue } from "@/lib/date-range";
 import { createTransaction, createSubscription, type CadenceType } from "@/lib/api";
 
 type FormTx = {
@@ -36,7 +37,7 @@ const generateSubscriptionId = () =>
     : `sub-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 
 export default function AddTransaction() {
-  const { categories: categoryList, txns, refresh, addLocal, upsertSubscription } = useDataCache();
+  const { categories: categoryList, txns, addLocal, upsertSubscription } = useDataCache();
   const [searchParams, setSearchParams] = useSearchParams();
 
   // Sort: expenses A→Z, then income A→Z
@@ -50,14 +51,6 @@ export default function AddTransaction() {
     return [...exp, ...inc];
   }, [categoryList]);
 
-  // Helper to get YYYY-MM-DD in local time (not UTC)
-  const todayLocal = () => {
-    const d = new Date();
-    const tz = d.getTimezoneOffset();
-    const local = new Date(d.getTime() - tz * 60 * 1000);
-    return local.toISOString().slice(0, 10);
-  };
-
   // Pre-fill form from URL parameters (e.g., when coming from Benefits page)
   const urlType = searchParams.get("type");
   const urlCategory = searchParams.get("category");
@@ -65,7 +58,7 @@ export default function AddTransaction() {
   const urlDescription = searchParams.get("description");
 
   const [form, setForm] = useState<FormTx>({
-    Date: todayLocal(),
+    Date: toDateInputValue(new Date()),
     Type: (urlType === "income" ? "income" : "expense") as "income" | "expense",
     Category: urlCategory || "",
     Amount: urlAmount ? parseFloat(urlAmount) || 0 : 0,
@@ -90,6 +83,12 @@ export default function AddTransaction() {
     makeSubscriptionDefaults(),
   );
   const [subscriptionNameDirty, setSubscriptionNameDirty] = useState(false);
+
+  const savingRef = useRef(false);
+  const [isSaving, setIsSaving] = useState(false);
+  const [pendingSubscriptionId, setPendingSubscriptionId] = useState<string>();
+  const [saveError, setSaveError] = useState("");
+  const [confirmation, setConfirmation] = useState("");
 
   useEffect(() => {
     if (!isRecurring) return;
@@ -195,8 +194,16 @@ export default function AddTransaction() {
     setErrors((prev) => ({ ...prev, category: undefined }));
   };
 
+  const setAmount = useCallback((amount: number) => {
+    setForm((previous) => ({ ...previous, Amount: amount }));
+    setErrors((previous) => previous.amount ? { ...previous, amount: undefined } : previous);
+  }, []);
+
   const onSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (savingRef.current) return;
+    setConfirmation("");
+    setSaveError("");
     const nextErrors: {
       category?: string;
       amount?: string;
@@ -253,12 +260,13 @@ export default function AddTransaction() {
 
     setErrors({});
 
-    let subscriptionId: string | undefined;
-    if (isRecurring) {
-      subscriptionId = generateSubscriptionId();
-      try {
+    savingRef.current = true;
+    setIsSaving(true);
+    let subscriptionId = pendingSubscriptionId;
+    try {
+      if (isRecurring && !subscriptionId) {
         const created = await createSubscription({
-          id: subscriptionId,
+          id: generateSubscriptionId(),
           name: subscriptionForm.name.trim(),
           amount: Amount,
           cadenceType: subscriptionForm.cadenceType,
@@ -267,17 +275,13 @@ export default function AddTransaction() {
           startDate: form.Date,
           lastLoggedDate: form.Date,
           endDate: subscriptionForm.endDate || undefined,
-          notes: subscriptionForm.notes.trim() ? subscriptionForm.notes.trim() : undefined,
+          notes: subscriptionForm.notes.trim() || undefined,
         });
+        subscriptionId = created.id;
+        setPendingSubscriptionId(subscriptionId);
         upsertSubscription(created);
-      } catch (error) {
-        console.error(error);
-        alert("Failed to create subscription. Please try again.");
-        return;
       }
-    }
 
-    try {
       const { id } = await createTransaction({
         date: form.Date,
         type: form.Type,
@@ -299,22 +303,44 @@ export default function AddTransaction() {
       if (isRecurring) {
         toggleRecurring(false);
       }
-      void refresh?.();
-      alert(isRecurring ? "Saved recurring transaction!" : "Saved!");
+      setPendingSubscriptionId(undefined);
+      setConfirmation(isRecurring ? "Recurring transaction saved." : "Transaction saved.");
     } catch (error) {
       console.error(error);
-      alert("Failed to save transaction. Please try again.");
+      setSaveError(
+        subscriptionId
+          ? "Subscription saved. Retry to log its first transaction."
+          : isRecurring
+            ? "Couldn’t save the subscription. Please try again."
+            : "Couldn’t save the transaction. Please try again.",
+      );
+    } finally {
+      savingRef.current = false;
+      setIsSaving(false);
     }
   };
 
   return (
-    <div className="max-w-2xl">
-      <form onSubmit={onSubmit} className="grid gap-4">
+    <form onSubmit={onSubmit} className="grid max-w-2xl gap-4">
+      <fieldset className="grid min-w-0 gap-4" disabled={isSaving || Boolean(pendingSubscriptionId)}>
+        <div className="grid gap-1">
+          <label htmlFor="transaction-amount" className="text-sm">Amount</label>
+          <AmountCalculatorInput
+            id="transaction-amount"
+            value={form.Amount || 0}
+            onChange={setAmount}
+            wrapperClassName="w-full"
+            inputClassName="w-full border p-2 rounded"
+          />
+          {errors.amount ? <p className="text-xs text-rose-600">{errors.amount}</p> : null}
+        </div>
+
         {/* Date */}
         <div className="grid gap-1">
           <label className="text-sm">Date</label>
           <input
             type="date"
+            required
             value={form.Date}
             onChange={(e) => setForm((f) => ({ ...f, Date: e.target.value }))}
             className="border p-2 rounded"
@@ -382,21 +408,6 @@ export default function AddTransaction() {
             </div>
           </div>
         )}
-
-        {/* Amount */}
-        <div className="grid gap-1">
-          <label className="text-sm">Amount</label>
-          <AmountCalculatorInput
-            value={form.Amount || 0}
-            onChange={(v) => {
-              setForm((f) => ({ ...f, Amount: v }));
-              setErrors((prev) => ({ ...prev, amount: undefined }));
-            }}
-            wrapperClassName="w-full"
-            inputClassName="w-full border p-2 rounded"
-          />
-          {errors.amount ? <p className="text-xs text-rose-600">{errors.amount}</p> : null}
-        </div>
 
         {/* Description (optional) */}
         <div className="grid gap-1">
@@ -518,16 +529,19 @@ export default function AddTransaction() {
             </p>
           )}
         </div>
+      </fieldset>
 
-        <div>
-          <button
-            className="bg-slate-900 text-white rounded px-4 py-2 disabled:opacity-50"
-            disabled={!form.Category.trim() || !Number.isFinite(form.Amount) || form.Amount <= 0}
-          >
-            Add
-          </button>
-        </div>
-      </form>
-    </div>
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+        <button
+          type="submit"
+          className="bg-slate-900 text-white rounded px-4 py-2 disabled:opacity-50"
+          disabled={isSaving || !form.Category.trim() || !Number.isFinite(form.Amount) || form.Amount <= 0}
+        >
+          {isSaving ? "Saving…" : pendingSubscriptionId ? "Retry transaction" : "Add"}
+        </button>
+        <span role="status" className="text-sm text-emerald-700">{confirmation}</span>
+        {saveError && <span role="alert" className="text-sm text-rose-700">{saveError}</span>}
+      </div>
+    </form>
   );
 }

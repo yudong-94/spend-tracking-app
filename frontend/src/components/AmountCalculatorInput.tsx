@@ -23,6 +23,7 @@ function getResponsivePanelWidth() {
 type Operation = "+" | "-" | "*" | "/";
 
 type AmountCalculatorInputProps = {
+  id?: string;
   value: number;
   onChange: (value: number) => void;
   placeholder?: string;
@@ -31,6 +32,7 @@ type AmountCalculatorInputProps = {
 };
 
 export default function AmountCalculatorInput({
+  id,
   value,
   onChange,
   placeholder,
@@ -99,6 +101,7 @@ export default function AmountCalculatorInput({
       }}
     >
       <CurrencyInput
+        id={id}
         value={value}
         onChange={onChange}
         placeholder={placeholder}

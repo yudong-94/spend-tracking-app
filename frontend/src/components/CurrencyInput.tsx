@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import type { FocusEventHandler, InputHTMLAttributes, MouseEventHandler, PointerEventHandler, RefObject } from "react";
 
 type CurrencyInputProps = {
+  id?: string;
   value: number;
   onChange: (v: number) => void;
   placeholder?: string;
@@ -16,6 +17,7 @@ type CurrencyInputProps = {
 };
 
 export default function CurrencyInput({
+  id,
   value,
   onChange,
   placeholder = "",
@@ -56,6 +58,7 @@ export default function CurrencyInput({
 
   return (
     <input
+      id={id}
       ref={mergedRef}
       inputMode={inputMode}
       placeholder={placeholder}
