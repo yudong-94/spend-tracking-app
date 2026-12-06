@@ -3,15 +3,24 @@ import { fmtUSD, fmtUSDSigned } from "@/lib/format";
 import { COL } from "@/lib/colors";
 import PageHeader from "@/components/PageHeader";
 import { useMemo, useState } from "react";
+import { Link } from "react-router-dom";
 import { BarChart, Bar, Cell, XAxis, YAxis, Tooltip, ResponsiveContainer, CartesianGrid } from "recharts";
-import { X } from "lucide-react";
+import { ArrowRight, X } from "lucide-react";
 import { computeQuickRange, formatDateRange, getMonthBounds, getMonthToDateRanges } from "@/lib/date-range";
 
 type Summary = { totalIncome: number; totalExpense: number; netCashFlow: number };
 type CatAmt = { category: string; amount: number };
+type CashFlowKind = "income" | "expense";
+type TrendPoint = {
+  month: string;
+  label: string;
+  income: number | null;
+  expense: number | null;
+  partial: boolean;
+};
 type CategorySelection = {
   label: string;
-  type: "income" | "expense";
+  type: CashFlowKind;
   start: string;
   end: string;
   rangeLabel: string;
@@ -23,7 +32,7 @@ const compactUSD = new Intl.NumberFormat(undefined, {
   notation: "compact",
 });
 const chartTitle = "text-sm font-medium text-slate-700";
-const chartInset = "rounded-lg border border-slate-200 bg-white p-4 sm:p-5";
+const cardClass = "min-w-0 rounded-lg border border-slate-200 bg-white p-4 sm:p-5";
 const chartAxis = {
   axisLine: false,
   tickLine: false,
@@ -52,21 +61,32 @@ const normalizeCategory = (value?: string | null) => {
   return trimmed || "Uncategorized";
 };
 
-function KPIRow({ summary }: { summary: Summary | null }) {
-  const net = summary?.netCashFlow ?? 0;
-  const netClass = net > 0 ? "text-emerald-600" : net < 0 ? "text-rose-600" : "text-slate-600";
+function SummaryRow({ summary, highlightSpending = false }: {
+  summary: Summary;
+  highlightSpending?: boolean;
+}) {
+  const metrics = [
+    { label: "Spending", amount: summary.totalExpense, color: "text-slate-900" },
+    { label: "Income", amount: summary.totalIncome, color: "text-emerald-700" },
+    {
+      label: "Net cash flow",
+      amount: summary.netCashFlow,
+      color: summary.netCashFlow < 0 ? "text-rose-700" : "text-slate-900",
+    },
+  ];
   return (
-    <section className="grid gap-3 sm:grid-cols-3">
-      <div>
-        Income: <strong className="text-emerald-600">{fmtUSD(summary?.totalIncome ?? 0)}</strong>
-      </div>
-      <div>
-        Expense: <strong className="text-rose-600">{fmtUSD(summary?.totalExpense ?? 0)}</strong>
-      </div>
-      <div>
-        Net: <strong className={netClass}>{fmtUSD(net)}</strong>
-      </div>
-    </section>
+    <dl className="grid grid-cols-3 items-start gap-2 sm:gap-6">
+      {metrics.map(({ label, amount, color }, index) => (
+        <div key={label} className="min-w-0">
+          <dt className="text-xs text-slate-600 sm:text-sm">{label}</dt>
+          <dd className={`mt-1 break-words font-semibold tabular-nums ${color} ${
+            highlightSpending && index === 0 ? "text-lg sm:text-3xl" : "text-sm sm:text-xl"
+          }`}>
+            {fmtUSD(amount, highlightSpending ? 2 : 0)}
+          </dd>
+        </div>
+      ))}
+    </dl>
   );
 }
 
@@ -78,8 +98,8 @@ function CategoryChart({
 }: {
   title: string;
   data: CatAmt[];
-  kind: "income" | "expense";
-  onCategoryClick?: (category: string) => void;
+  kind: CashFlowKind;
+  onCategoryClick: (category: string) => void;
 }) {
   const color = COL[kind];
   type ChartDatum = CatAmt & { isAggregate?: boolean };
@@ -99,15 +119,15 @@ function CategoryChart({
     return { label, amount: item.amount || 0, rawCategory: normalized, isAggregate };
   });
   const maxLabelLen = Math.max(0, ...normalizedData.map((x) => x.label.length));
-  const yCatWidth = Math.max(90, Math.min(260, Math.round(maxLabelLen * 7.2 + 16)));
-  const containerHeight = Math.max(108, 28 * normalizedData.length + 38);
+  const yCatWidth = Math.max(90, Math.min(160, Math.round(maxLabelLen * 7.2 + 16)));
+  const containerHeight = Math.max(176, 28 * normalizedData.length + 38);
   const maxAmount = Math.max(0, ...normalizedData.map((x) => x.amount));
   const handleRowClick = (row: NormalizedRow) => {
-    if (!onCategoryClick || row.isAggregate) return;
+    if (row.isAggregate) return;
     onCategoryClick(row.rawCategory);
   };
   return (
-    <figure className={chartInset}>
+    <figure className={cardClass}>
       <figcaption className={chartTitle}>{title}</figcaption>
       {normalizedData.length === 0 ? (
         <p className="mt-2 text-sm text-slate-500">No data yet.</p>
@@ -122,7 +142,14 @@ function CategoryChart({
               >
                 <CartesianGrid {...chartGrid} horizontal={false} />
                 <XAxis {...chartAxis} type="number" tickFormatter={formatChartAxis} />
-                <YAxis {...chartAxis} type="category" dataKey="label" width={yCatWidth} interval={0} />
+                <YAxis
+                  {...chartAxis}
+                  type="category"
+                  dataKey="label"
+                  width={yCatWidth}
+                  interval={0}
+                  tickFormatter={(label: string) => label.length > 21 ? `${label.slice(0, 20)}…` : label}
+                />
                 <Tooltip {...chartTooltip} />
                 <Bar
                   dataKey="amount"
@@ -130,7 +157,7 @@ function CategoryChart({
                   fill={color}
                   radius={chartBarRadius}
                   maxBarSize={18}
-                  cursor={onCategoryClick ? "pointer" : undefined}
+                  cursor="pointer"
                   onClick={({ payload }: { payload?: NormalizedRow }) => {
                     if (payload) handleRowClick(payload);
                   }}
@@ -148,11 +175,11 @@ function CategoryChart({
                       type="button"
                       className="w-full space-y-1 rounded text-left focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-slate-500"
                       onClick={() => handleRowClick(row)}
-                      disabled={!onCategoryClick || row.isAggregate}
+                      disabled={row.isAggregate}
                     >
-                      <div className="flex items-baseline justify-between text-sm">
+                      <div className="flex items-baseline justify-between gap-3 text-sm">
                         <span className="text-slate-600">{row.label}</span>
-                        <span className="font-medium tabular-nums text-slate-700">
+                        <span className="shrink-0 font-medium tabular-nums text-slate-700">
                           {fmtUSD(row.amount, 2)}
                         </span>
                       </div>
@@ -170,6 +197,48 @@ function CategoryChart({
             </ul>
           </div>
         </>
+      )}
+    </figure>
+  );
+}
+
+function TrendChart({ kind, data, through }: { kind: CashFlowKind; data: TrendPoint[]; through: string }) {
+  const label = kind === "expense" ? "Spending" : "Income";
+  return (
+    <figure className={cardClass}>
+      <figcaption className={chartTitle}>{label} over six months</figcaption>
+      {data.some((point) => point[kind] !== null) ? (
+        <>
+          <div className="mt-3 h-44">
+            <ResponsiveContainer width="100%" height="100%">
+              <BarChart data={data} margin={{ left: 0, right: 16, top: 4, bottom: 4 }}>
+                <CartesianGrid {...chartGrid} vertical={false} />
+                <XAxis {...chartAxis} dataKey="label" interval={0} />
+                <YAxis {...chartAxis} width={56} tickFormatter={formatChartAxis} />
+                <Tooltip {...chartTooltip} />
+                <Bar dataKey={kind} name={label} fill={COL[kind]} radius={chartBarRadius} maxBarSize={40}>
+                  {data.map((point) => (
+                    <Cell
+                      key={point.month}
+                      fillOpacity={point.partial ? 0.3 : 1}
+                      stroke={point.partial ? COL[kind] : undefined}
+                      strokeDasharray={point.partial ? "3 2" : undefined}
+                    />
+                  ))}
+                </Bar>
+              </BarChart>
+            </ResponsiveContainer>
+          </div>
+          <p className="mt-1 text-xs text-slate-500">* Current month through {through}</p>
+          <ul className="sr-only">
+            {data.map((point) => {
+              const amount = point[kind];
+              return <li key={point.month}>{point.label} {amount === null ? "No history" : fmtUSD(amount, 2)}</li>;
+            })}
+          </ul>
+        </>
+      ) : (
+        <p className="mt-2 text-sm text-slate-500">No data yet.</p>
       )}
     </figure>
   );
@@ -209,8 +278,6 @@ export default function Dashboard() {
   const mIncomeCats = getBreakdown("income", m.start, m.end);
   const mExpenseCats = getBreakdown("expense", m.start, m.end);
   const ySummary = getSummary(y.start, y.end);
-  const yIncomeCats = getBreakdown("income", y.start, y.end);
-  const yExpenseCats = getBreakdown("expense", y.start, y.end);
 
   const previousSpending = getSummary(previous.start, previous.end).totalExpense;
   const change = Math.round((mSummary.totalExpense - previousSpending) * 100) / 100;
@@ -218,15 +285,19 @@ export default function Dashboard() {
     ? biggestSpendingChange(mExpenseCats, getBreakdown("expense", previous.start, previous.end), change)
     : undefined;
 
-  const trend = Array.from({ length: 6 }, (_, index) => {
+  const trend: TrendPoint[] = Array.from({ length: 6 }, (_, index) => {
     const month = getMonthBounds(today, index - 5);
     const partial = index === 5;
     const end = partial ? m.end : month.end;
     const label = monthName.format(new Date(month.start));
+    const summary = firstDate && firstDate <= end
+      ? partial ? mSummary : getSummary(month.start, end)
+      : null;
     return {
       month: month.start,
       label: partial ? `${label}*` : label,
-      amount: firstDate && firstDate <= end ? getSummary(month.start, end).totalExpense : null,
+      income: summary?.totalIncome ?? null,
+      expense: summary?.totalExpense ?? null,
       partial,
     };
   });
@@ -268,137 +339,100 @@ export default function Dashboard() {
       .sort((a, b) => b.date.localeCompare(a.date));
   }, [txns, selectedCategory]);
 
+  const initialLoading = isLoading && !lastSyncAt;
+  const through = formatDateRange({ start: m.end, end: m.end });
+
   return (
-    <div className="space-y-8">
+    <div className="space-y-6">
       <PageHeader lastUpdated={lastSyncAt ?? null} onRefresh={onRefresh} isRefreshing={isRefreshing} />
 
-      <section className={chartInset}>
-        <h2 className={chartTitle}>Spending this month</h2>
-        {isLoading && !lastSyncAt ? (
-          <p role="status" className="mt-2 text-sm text-slate-500">Loading spending…</p>
+      <section aria-labelledby="this-month" className={cardClass}>
+        <div className="mb-4 flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
+          <h2 id="this-month" className="font-semibold text-slate-900">This month</h2>
+          <span className="text-xs text-slate-500">{formatDateRange(m)}</span>
+        </div>
+        {initialLoading ? (
+          <p role="status" className="text-sm text-slate-500">Loading dashboard…</p>
         ) : (
           <>
-            <p className="mt-1 text-3xl font-semibold tabular-nums text-slate-900">
-              {fmtUSD(mSummary.totalExpense, 2)}
-            </p>
-            {canCompare ? (
-              <div className="mt-1 text-sm text-slate-700">
-                <p>
-                  {change === 0
-                    ? "Same spending as this point last month"
-                    : `${fmtUSD(Math.abs(change), 2)} ${change > 0 ? "more" : "less"} than at this point last month`}
-                  <span className="ml-2 text-xs text-slate-500">
-                    {formatDateRange(m)} vs. {formatDateRange(previous)}
-                  </span>
-                </p>
-                {driver && (
-                  <p className="mt-1">
-                    Biggest {change > 0 ? "increase" : "decrease"} was{" "}
-                    <button
-                      type="button"
-                      className="font-medium text-slate-900 underline decoration-slate-400 underline-offset-2 hover:decoration-slate-900"
-                      onClick={() => openCategoryTransactions(
-                        driver.category,
-                        "expense",
-                        change > 0
-                          ? { ...m, label: "This Month to Date" }
-                          : { ...previous, label: "Same Period Last Month" },
-                      )}
-                    >
-                      {driver.category}
-                    </button>
-                    {" "}({driver.cents > 0 ? "+" : "−"}{fmtUSD(Math.abs(driver.cents) / 100, 2)}).
+            <SummaryRow summary={mSummary} highlightSpending />
+            <div className="mt-4 space-y-1 border-t border-slate-200 pt-3 text-sm text-slate-700">
+              {canCompare ? (
+                <>
+                  <p>
+                    {change === 0
+                      ? "Same spending as this point last month."
+                      : `${fmtUSD(Math.abs(change), 2)} ${change > 0 ? "more" : "less"} spent than at this point last month.`}
+                    <span className="block text-xs text-slate-500 sm:ml-2 sm:inline">
+                      {formatDateRange(m)} vs. {formatDateRange(previous)}
+                    </span>
                   </p>
-                )}
-              </div>
-            ) : (
-              <p className="mt-1 text-sm text-slate-500">
-                {hasHistory ? "No recorded history for the same period last month." : "No transactions recorded yet."}
-              </p>
-            )}
-          </>
-        )}
-        {hasHistory && (
-          <figure className="mt-5 border-t border-slate-200 pt-4">
-            <figcaption className={chartTitle}>Spending over six months</figcaption>
-            <div className="mt-3 h-40">
-              <ResponsiveContainer width="100%" height="100%">
-                <BarChart data={trend} margin={{ left: 0, right: 16, top: 4, bottom: 4 }}>
-                  <CartesianGrid {...chartGrid} vertical={false} />
-                  <XAxis {...chartAxis} dataKey="label" interval={0} />
-                  <YAxis {...chartAxis} width={56} tickFormatter={formatChartAxis} />
-                  <Tooltip {...chartTooltip} />
-                  <Bar dataKey="amount" name="Spending" fill={COL.expense} radius={chartBarRadius} maxBarSize={40}>
-                    {trend.map((point) => (
-                      <Cell
-                        key={point.month}
-                        fillOpacity={point.partial ? 0.3 : 1}
-                        stroke={point.partial ? COL.expense : undefined}
-                        strokeDasharray={point.partial ? "3 2" : undefined}
-                      />
-                    ))}
-                  </Bar>
-                </BarChart>
-              </ResponsiveContainer>
+                  {driver && (
+                    <p>
+                      Biggest {change > 0 ? "increase" : "decrease"} was{" "}
+                      <button
+                        type="button"
+                        className="font-medium text-slate-900 underline decoration-slate-400 underline-offset-2 hover:decoration-slate-900"
+                        onClick={() => openCategoryTransactions(
+                          driver.category,
+                          "expense",
+                          change > 0
+                            ? { ...m, label: "This Month to Date" }
+                            : { ...previous, label: "Same Period Last Month" },
+                        )}
+                      >
+                        {driver.category}
+                      </button>
+                      {" "}({driver.cents > 0 ? "+" : "−"}{fmtUSD(Math.abs(driver.cents) / 100, 2)}).
+                    </p>
+                  )}
+                </>
+              ) : (
+                <p className="text-slate-500">
+                  {hasHistory ? "No recorded history for the same period last month." : "No transactions recorded yet."}
+                </p>
+              )}
             </div>
-            <p className="mt-1 text-xs text-slate-500">* Current month through {formatDateRange({ start: m.end, end: m.end })}</p>
-            <ul className="sr-only">
-              {trend.map((point) => (
-                <li key={point.month}>
-                  {point.label} {point.amount === null ? "No history" : fmtUSD(point.amount, 2)}
-                </li>
-              ))}
-            </ul>
-          </figure>
+          </>
         )}
       </section>
 
-      <CategoryChart
-        title="Spending by category this month"
-        data={mExpenseCats}
-        kind="expense"
-        onCategoryClick={(category) =>
-          openCategoryTransactions(category, "expense", { ...m, label: "This Month to Date" })
-        }
-      />
+      {!initialLoading && (
+        <>
+          {([
+            { kind: "expense", label: "Spending", categories: mExpenseCats },
+            { kind: "income", label: "Income", categories: mIncomeCats },
+          ] as const).map(({ kind, label, categories }) => (
+            <section key={kind} aria-labelledby={`${kind}-heading`} className="space-y-3">
+              <h2 id={`${kind}-heading`} className="font-semibold text-slate-900">{label}</h2>
+              <div className="grid items-start gap-4 md:grid-cols-2">
+                <CategoryChart
+                  title={`${label} by category this month`}
+                  data={categories}
+                  kind={kind}
+                  onCategoryClick={(category) =>
+                    openCategoryTransactions(category, kind, { ...m, label: "This Month to Date" })
+                  }
+                />
+                <TrendChart kind={kind} data={trend} through={through} />
+              </div>
+            </section>
+          ))}
 
-      <details className="rounded-lg border bg-white p-4">
-        <summary className="cursor-pointer text-sm font-medium text-slate-700">
-          Income and year-to-date details
-        </summary>
-        <div className="mt-4 space-y-4">
-          <h2 className="font-semibold">This Month</h2>
-          <KPIRow summary={mSummary} />
-          <CategoryChart
-            title="Income by category this month"
-            data={mIncomeCats}
-            kind="income"
-            onCategoryClick={(category) =>
-              openCategoryTransactions(category, "income", { ...m, label: "This Month to Date" })
-            }
-          />
-          <h2 className="font-semibold">Year to Date</h2>
-          <KPIRow summary={ySummary} />
-          <div className="grid gap-4 lg:grid-cols-2">
-            <CategoryChart
-              title="Income by category this year"
-              data={yIncomeCats}
-              kind="income"
-              onCategoryClick={(category) =>
-                openCategoryTransactions(category, "income", { ...y, label: "Year to Date" })
-              }
-            />
-            <CategoryChart
-              title="Spending by category this year"
-              data={yExpenseCats}
-              kind="expense"
-              onCategoryClick={(category) =>
-                openCategoryTransactions(category, "expense", { ...y, label: "Year to Date" })
-              }
-            />
-          </div>
-        </div>
-      </details>
+          <section aria-labelledby="year-to-date" className={cardClass}>
+            <div className="mb-4 flex flex-wrap items-baseline justify-between gap-x-3 gap-y-2">
+              <h2 id="year-to-date" className="font-semibold text-slate-900">Year to date</h2>
+              <Link
+                to="/analytics?tab=breakdown&range=ytd"
+                className="inline-flex items-center gap-1 text-sm font-medium text-slate-700 underline-offset-2 hover:underline"
+              >
+                View YTD in Analytics <ArrowRight className="h-4 w-4" aria-hidden="true" />
+              </Link>
+            </div>
+            <SummaryRow summary={ySummary} />
+          </section>
+        </>
+      )}
       {selectedCategory ? (
         <TransactionsModal
           selection={selectedCategory}

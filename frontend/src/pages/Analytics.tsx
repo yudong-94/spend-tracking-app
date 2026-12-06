@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
+import { useSearchParams } from "react-router-dom";
 import { useDataCache } from "@/state/data-cache";
 import type { Tx } from "@/state/data-cache";
 import { fmtUSD } from "@/lib/format";
@@ -121,6 +122,43 @@ const getCategoryChartSizing = (rows: CategoryRow[]) => {
 };
 
 type Tab = "monthly" | "annual" | "breakdown" | "compare";
+type AnalyticsView = {
+  start: string;
+  end: string;
+  categories: string[];
+  tab: Tab;
+  quickRange: QuickRangeKey | "custom";
+};
+
+const ANALYTICS_STATE_KEY = "analytics-state-v1";
+
+function readInitialView(searchParams: URLSearchParams): AnalyticsView {
+  if (searchParams.get("tab") === "breakdown" && searchParams.get("range") === "ytd") {
+    return { ...computeQuickRange("ytd"), categories: [], tab: "breakdown", quickRange: "ytd" };
+  }
+
+  const defaults: AnalyticsView = { start: "", end: "", categories: [], tab: "monthly", quickRange: "all" };
+  if (typeof window === "undefined") return defaults;
+
+  try {
+    const raw = localStorage.getItem(ANALYTICS_STATE_KEY);
+    if (!raw) return defaults;
+    const saved = JSON.parse(raw) as Partial<AnalyticsView>;
+    const quickRange = isQuickRangeKey(saved.quickRange) ? saved.quickRange : "custom";
+    const range = quickRange === "custom"
+      ? { start: saved.start ?? "", end: saved.end ?? "" }
+      : computeQuickRange(quickRange);
+    return {
+      ...range,
+      categories: Array.isArray(saved.categories) ? saved.categories : defaults.categories,
+      tab: saved.tab ?? defaults.tab,
+      quickRange,
+    };
+  } catch (error) {
+    console.debug("Unable to load analytics filters", error);
+    return defaults;
+  }
+}
 
 const savingsRate = (totals: { income: number; net: number }) =>
   totals.income > 0 ? totals.net / totals.income : null;
@@ -138,46 +176,19 @@ function Metric({ label, value, color = "text-slate-900" }: { label: string; val
 
 export default function Analytics() {
   const { txns: all, getCategories, refresh, isLoading, lastSyncAt } = useDataCache();
+  const [searchParams] = useSearchParams();
+  const [initialView] = useState(() => readInitialView(searchParams));
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [lastUpdated, setLastUpdated] = useState<number | null>(null);
-  const [start, setStart] = useState<string>("");
-  const [end, setEnd] = useState<string>("");
-  const [categories, setCategories] = useState<string[]>([]);
-  const [tab, setTab] = useState<Tab>("monthly");
-  const [quickRange, setQuickRange] = useState<QuickRangeKey | "custom">("all");
-  // Persist filters + tab selection
-  const LS_KEY = "analytics-state-v1";
-  useEffect(() => {
-    try {
-      const raw = localStorage.getItem(LS_KEY);
-      if (!raw) return;
-      const s = JSON.parse(raw) as {
-        start?: string;
-        end?: string;
-        categories?: string[];
-        tab?: Tab;
-        quickRange?: string;
-      };
-      if (isQuickRangeKey(s.quickRange)) {
-        const range = computeQuickRange(s.quickRange);
-        setQuickRange(s.quickRange);
-        setStart(range.start);
-        setEnd(range.end);
-      } else {
-        if (s.start) setStart(s.start);
-        if (s.end) setEnd(s.end);
-        setQuickRange("custom");
-      }
-      if (Array.isArray(s.categories)) setCategories(s.categories);
-      if (s.tab) setTab(s.tab);
-    } catch (error) {
-      console.debug("Unable to load analytics filters", error);
-    }
-  }, []);
+  const [start, setStart] = useState(initialView.start);
+  const [end, setEnd] = useState(initialView.end);
+  const [categories, setCategories] = useState(initialView.categories);
+  const [tab, setTab] = useState(initialView.tab);
+  const [quickRange, setQuickRange] = useState(initialView.quickRange);
   useEffect(() => {
     try {
       localStorage.setItem(
-        LS_KEY,
+        ANALYTICS_STATE_KEY,
         JSON.stringify({ start, end, categories, tab, quickRange }),
       );
     } catch (error) {
