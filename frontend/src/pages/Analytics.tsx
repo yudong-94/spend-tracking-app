@@ -1,1362 +1,379 @@
 import { useEffect, useMemo, useState } from "react";
-import { useSearchParams } from "react-router-dom";
-import { useDataCache } from "@/state/data-cache";
-import type { Tx } from "@/state/data-cache";
-import { fmtUSD } from "@/lib/format";
-import { COL } from "@/lib/colors";
-import PageHeader from "@/components/PageHeader";
+import { Link, useSearchParams } from "react-router-dom";
+import { ArrowRight } from "lucide-react";
+import { Bar, BarChart, CartesianGrid, Cell, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import CategorySelect from "@/components/CategorySelect";
-import {
-  BarChart,
-  Bar,
-  XAxis,
-  YAxis,
-  Tooltip,
-  ResponsiveContainer,
-  CartesianGrid,
-  LineChart,
-  Line,
-  Legend,
-} from "recharts";
-import { estimateYAxisWidthFromMax, percentFormatter } from "@/lib/chart";
 import ComparisonTab from "@/components/ComparisonTab";
+import PageHeader from "@/components/PageHeader";
+import { COL } from "@/lib/colors";
+import { estimateYAxisWidthFromMax, percentFormatter } from "@/lib/chart";
 import {
   QUICK_RANGE_OPTIONS,
   computeQuickRange,
   formatDateRange,
   getMonthBounds,
-  toDateInputValue,
   isQuickRangeKey,
+  toDateInputValue,
   type QuickRangeKey,
 } from "@/lib/date-range";
-import { getMonthlyComparison } from "@/lib/monthly-comparison";
+import { fmtUSD } from "@/lib/format";
+import { useDataCache, type Tx } from "@/state/data-cache";
 
-// Tooltip for savings rate charts
-type SavingsTooltipPayload = Array<{ value?: number | string }>;
+type Tab = "trends" | "breakdown" | "compare";
+type Interval = "month" | "year";
+type Metric = "expense" | "income" | "net" | "rate";
+type Range = { start: string; end: string };
+type RangeKey = QuickRangeKey | "last-12-months" | "custom";
+type View = Range & {
+  categories: string[];
+  tab: Tab;
+  quickRange: RangeKey;
+  interval: Interval;
+  metric: Metric;
+};
+type Totals = { expense: number; income: number };
+type TrendPoint = { label: string; period: Range; partial: boolean; value: number | null };
 
-type SimpleTooltipFormatter = (
-  value: number | string,
-  name: string,
-  payload: unknown,
-  index: number,
-) => string;
+const STATE_KEY = "analytics-state-v1";
+const rangeOptions = [
+  { key: "last-12-months", label: "Last 12 months" },
+  ...QUICK_RANGE_OPTIONS,
+] as const;
+const metrics = {
+  expense: { label: "Spending", color: COL.expense },
+  income: { label: "Income", color: COL.income },
+  net: { label: "Net cash flow", color: COL.net },
+  rate: { label: "Savings rate", color: COL.net },
+} as const;
+const metricKeys = ["expense", "income", "net", "rate"] as const;
+const monthLabel = new Intl.DateTimeFormat(undefined, { month: "short", year: "2-digit", timeZone: "UTC" });
+const compactUSD = new Intl.NumberFormat(undefined, { style: "currency", currency: "USD", notation: "compact" });
+const panel = "min-w-0 rounded-lg border border-slate-200 bg-white p-4 sm:p-5";
 
+function quickRangeBounds(key: Exclude<RangeKey, "custom">): Range {
+  if (key !== "last-12-months") return computeQuickRange(key);
+  const now = new Date();
+  return { start: getMonthBounds(now, -11).start, end: toDateInputValue(now) };
+}
 
-function RateTooltip({
-  active,
-  payload,
-  label,
-}: {
-  active?: boolean;
-  payload?: SavingsTooltipPayload;
-  label?: string;
-}) {
-  if (!active || !payload || payload.length === 0) return null;
-  const rawValue = payload[0]?.value;
-  const v = typeof rawValue === "number" ? rawValue : Number(rawValue);
+function readInitialView(searchParams: URLSearchParams): View {
+  const defaults: View = {
+    ...quickRangeBounds("last-12-months"),
+    quickRange: "last-12-months",
+    categories: [],
+    tab: "trends",
+    interval: "month",
+    metric: "expense",
+  };
+  try {
+    if (typeof window !== "undefined") {
+      const raw = localStorage.getItem(STATE_KEY);
+      if (raw) {
+        const saved = JSON.parse(raw) as Partial<Omit<View, "tab">> & { tab?: string };
+        const savedTab: string | undefined = saved.tab;
+        defaults.tab = savedTab === "breakdown" || savedTab === "compare" ? savedTab : "trends";
+        defaults.interval = saved.interval === "year" || savedTab === "annual" ? "year" : "month";
+        defaults.metric = saved.metric && metricKeys.includes(saved.metric) ? saved.metric : "expense";
+        defaults.categories = Array.isArray(saved.categories) ? saved.categories : [];
+        if (saved.quickRange === "custom") {
+          Object.assign(defaults, { start: saved.start || "", end: saved.end || "", quickRange: "custom" });
+        } else if (saved.quickRange === "last-12-months" || isQuickRangeKey(saved.quickRange)) {
+          Object.assign(defaults, quickRangeBounds(saved.quickRange), { quickRange: saved.quickRange });
+        }
+      }
+    }
+  } catch (error) {
+    console.debug("Unable to load analytics filters", error);
+  }
+  if (searchParams.get("tab") === "breakdown" && searchParams.get("range") === "ytd") {
+    return { ...defaults, ...quickRangeBounds("ytd"), categories: [], tab: "breakdown", quickRange: "ytd" };
+  }
+  return defaults;
+}
+
+function periodTotals(rows: Tx[]): Totals {
+  const totals = { expense: 0, income: 0 };
+  for (const row of rows) totals[row.type] += row.amount;
+  return totals;
+}
+
+function metricValue({ expense, income }: Totals, metric: Metric) {
+  if (metric === "net") return income - expense;
+  if (metric === "rate") return income > 0 ? (income - expense) / income : null;
+  return metric === "income" ? income : expense;
+}
+
+function getTrendPoints(
+  rows: Tx[],
+  interval: Interval,
+  metric: Metric,
+  range: Range,
+  firstDate: string,
+): TrendPoint[] {
+  if (!firstDate || range.end < firstDate || (range.start && range.end < range.start)) return [];
+  const width = interval === "month" ? 7 : 4;
+  const byPeriod = new Map<string, Totals>();
+  for (const row of rows) {
+    const key = row.date.slice(0, width);
+    const totals = byPeriod.get(key) ?? { expense: 0, income: 0 };
+    totals[row.type] += row.amount;
+    byPeriod.set(key, totals);
+  }
+
+  const start = range.start || firstDate;
+  const first = new Date(start + "T00:00:00");
+  const last = new Date(range.end + "T00:00:00");
+  if (!Number.isFinite(first.getTime()) || !Number.isFinite(last.getTime())) return [];
+
+  const yearOffset = last.getFullYear() - first.getFullYear();
+  const count = interval === "month" ? yearOffset * 12 + last.getMonth() - first.getMonth() + 1 : yearOffset + 1;
+  return Array.from({ length: count }, (_, index) => {
+    const year = first.getFullYear() + index;
+    const bounds = interval === "month"
+      ? getMonthBounds(first, index)
+      : { start: toDateInputValue(new Date(year, 0, 1)), end: toDateInputValue(new Date(year, 11, 31)) };
+    const period = {
+      start: bounds.start < start ? start : bounds.start,
+      end: bounds.end > range.end ? range.end : bounds.end,
+    };
+    if (period.start < firstDate && firstDate <= period.end) period.start = firstDate;
+    const partial = period.start > bounds.start || period.end < bounds.end;
+    const label = interval === "month" ? monthLabel.format(new Date(bounds.start)) : String(year);
+    const totals = byPeriod.get(bounds.start.slice(0, width));
+    return {
+      label: partial ? label + "*" : label,
+      period,
+      partial,
+      value: period.end < firstDate ? null : metricValue(totals ?? { expense: 0, income: 0 }, metric),
+    };
+  });
+}
+
+function TrendChart({ points, metric }: { points: TrendPoint[]; metric: Metric }) {
+  const { label, color } = metrics[metric];
+  const formatValue = metric === "rate" ? percentFormatter : (value: number) => fmtUSD(value, 2);
+  const formatAxis = metric === "rate" ? percentFormatter : (value: number) => compactUSD.format(value);
+  const hasData = points.some((point) => point.value !== null);
+  const maxValue = Math.max(0, ...points.map((point) => Math.abs(point.value ?? 0)));
+  const axis = { axisLine: false, tickLine: false, tickMargin: 8, tick: { fontSize: 12, fill: "#475569" } };
   return (
-    <div className="rounded border bg-white p-2 text-sm shadow">
-      <div className="font-medium">{label ?? ""}</div>
-      <div>Saving rate: {Number.isFinite(v) ? percentFormatter(v) : "—"}</div>
-      <div className="mt-1 text-xs text-slate-500">
-        Formula: net ÷ income. Years with zero income are omitted.
-      </div>
+    <figure className={panel}>
+      <figcaption className="font-semibold text-slate-900">{label} trend</figcaption>
+      {hasData ? (
+        <>
+          <div className="mt-4 h-64">
+            <ResponsiveContainer width="100%" height="100%">
+              <BarChart data={points} margin={{ left: 0, right: 12, top: 4, bottom: 4 }}>
+                <CartesianGrid stroke={COL.grid} strokeDasharray="3 3" vertical={false} />
+                <XAxis {...axis} dataKey="label" interval="preserveStartEnd" minTickGap={10} />
+                <YAxis {...axis} width={estimateYAxisWidthFromMax(maxValue, formatAxis)} tickFormatter={formatAxis} />
+                <Tooltip
+                  cursor={{ fill: "#f1f5f9" }}
+                  contentStyle={{ borderRadius: 8, borderColor: "#e2e8f0", fontSize: 12 }}
+                  formatter={(value: number | string) => formatValue(Number(value))}
+                  labelFormatter={(heading: string | number, payload: readonly { payload?: TrendPoint }[]) => {
+                    const period = payload[0]?.payload?.period;
+                    return period ? formatDateRange(period, true) : heading;
+                  }}
+                />
+                <Bar dataKey="value" name={label} fill={color} radius={[4, 4, 4, 4]} maxBarSize={44}>
+                  {points.map((point) => (
+                    <Cell
+                      key={point.period.start}
+                      fillOpacity={point.partial ? 0.3 : 1}
+                      stroke={point.partial ? color : undefined}
+                      strokeDasharray={point.partial ? "3 2" : undefined}
+                    />
+                  ))}
+                </Bar>
+              </BarChart>
+            </ResponsiveContainer>
+          </div>
+          {points.some((point) => point.partial && point.value !== null) && (
+            <p className="mt-2 text-xs text-slate-500">* Partial period</p>
+          )}
+          <ul className="sr-only">
+            {points.map((point) => (
+              <li key={point.period.start}>
+                {formatDateRange(point.period, true)} {point.value === null ? "No data" : formatValue(point.value)}
+              </li>
+            ))}
+          </ul>
+        </>
+      ) : (
+        <p className="mt-2 text-sm text-slate-500">
+          {metric === "rate" ? "Savings rate requires income in the selected period." : "No data for the selected period."}
+        </p>
+      )}
+    </figure>
+  );
+}
+
+function Breakdown({ rows, range, totals }: { rows: Tx[]; range: Range; totals: Totals }) {
+  const groups = { expense: new Map<string, number>(), income: new Map<string, number>() };
+  for (const row of rows) {
+    const group = groups[row.type];
+    group.set(row.category, (group.get(row.category) ?? 0) + row.amount);
+  }
+  return (
+    <div className="grid items-start gap-4 lg:grid-cols-2">
+      {(["expense", "income"] as const).map((kind) => (
+        <section key={kind} className={panel}>
+          <h3 className="font-semibold text-slate-900">{metrics[kind].label} by category</h3>
+          <p className="mt-1 text-sm tabular-nums text-slate-600">{fmtUSD(totals[kind], 2)} total</p>
+          {groups[kind].size > 0 ? (
+            <ul className="mt-3 divide-y divide-slate-100">
+              {[...groups[kind]].sort((a, b) => b[1] - a[1]).map(([category, amount]) => {
+                const share = totals[kind] > 0 ? amount / totals[kind] : null;
+                const query = new URLSearchParams({ type: kind, category, start: range.start, end: range.end });
+                return (
+                  <li key={category}>
+                    <Link
+                      to={"/transactions?" + query}
+                      className="group flex items-center gap-2 rounded px-1 py-2.5 text-sm hover:bg-slate-50 focus-visible:outline-slate-500"
+                    >
+                      <span className="min-w-0 flex-1 break-words font-medium text-slate-700 group-hover:underline">{category.trim() || "Uncategorized"}</span>
+                      <span className="shrink-0 tabular-nums text-slate-900">{fmtUSD(amount, 2)}</span>
+                      <span className="w-12 shrink-0 text-right text-xs tabular-nums text-slate-500">
+                        {share === null ? "—" : percentFormatter(share)}
+                      </span>
+                      <ArrowRight className="h-3.5 w-3.5 shrink-0 text-slate-400" aria-hidden="true" />
+                    </Link>
+                  </li>
+                );
+              })}
+            </ul>
+          ) : <p className="mt-3 text-sm text-slate-500">No data for the selected period.</p>}
+        </section>
+      ))}
     </div>
   );
 }
-type Point = { month: string; income: number; expense: number; net: number };
-type YearPoint = { year: string; income: number; expense: number; net: number };
-type CategoryRow = { id: string; label: string; amount: number };
 
-const formatTooltipValue: SimpleTooltipFormatter = (value) =>
-  fmtUSD(typeof value === "number" ? value : Number(value));
-
-const ym = (d: string) => d.slice(0, 7);
-const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-const MIN_Y_AXIS = 56; // lower bound for Y-axis width
-const MONTH_LABEL_FORMATTER = new Intl.DateTimeFormat(undefined, { month: "short", year: "numeric" });
-const MAX_CATEGORY_ROWS = 15;
-
-const formatMonthLabel = (value: string) => {
-  if (!value) return value;
-  const [yearStr, monthStr] = value.split("-");
-  const year = Number.parseInt(yearStr, 10);
-  const month = Number.parseInt(monthStr, 10);
-  if (Number.isNaN(year) || Number.isNaN(month) || month < 1 || month > 12) return value;
-  return MONTH_LABEL_FORMATTER.format(new Date(year, month - 1, 1));
-};
-
-const prepareCategoryRows = (items: Array<{ category: string; amount: number }>): CategoryRow[] => {
-  const sorted = [...items].sort((a, b) => (b.amount || 0) - (a.amount || 0));
-  if (!sorted.length) return [];
-  const trimmed =
-    sorted.length > MAX_CATEGORY_ROWS
-      ? [
-          ...sorted.slice(0, MAX_CATEGORY_ROWS - 1),
-          { category: "Other", amount: sorted.slice(MAX_CATEGORY_ROWS - 1).reduce((s, x) => s + (x.amount || 0), 0) },
-        ]
-      : sorted;
-  return trimmed.map((row, idx) => {
-    const rawName = typeof row.category === "string" ? row.category.trim() : "";
-    const isOtherBucket = rawName.toLowerCase() === "other";
-    const label = rawName || (isOtherBucket ? "Other" : "Uncategorized");
-    const idBase = rawName
-      ? rawName.toLowerCase().replace(/\s+/g, "-")
-      : isOtherBucket
-        ? "other"
-        : "uncategorized";
-    return {
-      id: `${idBase}-${idx}`,
-      label,
-      amount: row.amount || 0,
-    };
-  });
-};
-
-const getCategoryChartSizing = (rows: CategoryRow[]) => {
-  const count = rows.length;
-  const maxLabelLen = Math.max(0, ...rows.map((row) => row.label.length));
-  const yAxisWidth = Math.max(90, Math.min(260, Math.round(maxLabelLen * 7.2 + 16)));
-  const height = Math.max(260, Math.min(560, 28 * count + 40));
-  return { height, yAxisWidth };
-};
-
-type Tab = "monthly" | "annual" | "breakdown" | "compare";
-type AnalyticsView = {
-  start: string;
-  end: string;
-  categories: string[];
-  tab: Tab;
-  quickRange: QuickRangeKey | "custom";
-};
-
-const ANALYTICS_STATE_KEY = "analytics-state-v1";
-
-function readInitialView(searchParams: URLSearchParams): AnalyticsView {
-  if (searchParams.get("tab") === "breakdown" && searchParams.get("range") === "ytd") {
-    return { ...computeQuickRange("ytd"), categories: [], tab: "breakdown", quickRange: "ytd" };
-  }
-
-  const defaults: AnalyticsView = { start: "", end: "", categories: [], tab: "monthly", quickRange: "all" };
-  if (typeof window === "undefined") return defaults;
-
-  try {
-    const raw = localStorage.getItem(ANALYTICS_STATE_KEY);
-    if (!raw) return defaults;
-    const saved = JSON.parse(raw) as Partial<AnalyticsView>;
-    const quickRange = isQuickRangeKey(saved.quickRange) ? saved.quickRange : "custom";
-    const range = quickRange === "custom"
-      ? { start: saved.start ?? "", end: saved.end ?? "" }
-      : computeQuickRange(quickRange);
-    return {
-      ...range,
-      categories: Array.isArray(saved.categories) ? saved.categories : defaults.categories,
-      tab: saved.tab ?? defaults.tab,
-      quickRange,
-    };
-  } catch (error) {
-    console.debug("Unable to load analytics filters", error);
-    return defaults;
-  }
-}
-
-const savingsRate = (totals: { income: number; net: number }) =>
-  totals.income > 0 ? totals.net / totals.income : null;
-
-const formatRate = (rate: number | null) => rate == null ? "—" : percentFormatter(rate);
-
-function Metric({ label, value, color = "text-slate-900" }: { label: string; value: string; color?: string }) {
-  return (
-    <div className="rounded-lg border bg-white p-3">
-      <div className="text-xs text-slate-500">{label}</div>
-      <div className={`text-lg font-semibold tabular-nums ${color}`}>{value}</div>
-    </div>
+function choiceClass(selected: boolean) {
+  return "rounded-full border px-3 py-1.5 text-sm " + (
+    selected ? "border-slate-900 bg-slate-900 text-white" : "border-slate-200 bg-white text-slate-700 hover:bg-slate-50"
   );
 }
 
 export default function Analytics() {
-  const { txns: all, getCategories, refresh, isLoading, lastSyncAt } = useDataCache();
+  const { txns, getCategories, refresh, isLoading, lastSyncAt } = useDataCache();
   const [searchParams] = useSearchParams();
-  const [initialView] = useState(() => readInitialView(searchParams));
+  const [view, setView] = useState(() => readInitialView(searchParams));
   const [isRefreshing, setIsRefreshing] = useState(false);
-  const [lastUpdated, setLastUpdated] = useState<number | null>(null);
-  const [start, setStart] = useState(initialView.start);
-  const [end, setEnd] = useState(initialView.end);
-  const [categories, setCategories] = useState(initialView.categories);
-  const [tab, setTab] = useState(initialView.tab);
-  const [quickRange, setQuickRange] = useState(initialView.quickRange);
+  const { start, end, categories, tab, quickRange, interval, metric } = view;
   useEffect(() => {
     try {
-      localStorage.setItem(
-        ANALYTICS_STATE_KEY,
-        JSON.stringify({ start, end, categories, tab, quickRange }),
-      );
+      localStorage.setItem(STATE_KEY, JSON.stringify(view));
     } catch (error) {
       console.debug("Unable to persist analytics filters", error);
     }
-  }, [start, end, categories, tab, quickRange]);
+  }, [view]);
 
-  const applyQuickRange = (key: QuickRangeKey) => {
-    const { start: nextStart, end: nextEnd } = computeQuickRange(key);
-    setQuickRange(key);
-    setStart(nextStart);
-    setEnd(nextEnd);
+  const today = toDateInputValue(new Date());
+  const cutoff = end && end < today ? end : today;
+  const firstDate = useMemo(() => txns.reduce(
+    (first, row) => !first || row.date < first ? row.date : first, "",
+  ), [txns]);
+  const filtered = useMemo(() => txns.filter((row) =>
+    (!start || row.date >= start) && row.date <= cutoff && (!categories.length || categories.includes(row.category)),
+  ), [txns, start, cutoff, categories]);
+  const totals = useMemo(() => periodTotals(filtered), [filtered]);
+  const points = useMemo(
+    () => tab === "trends" ? getTrendPoints(filtered, interval, metric, { start, end: cutoff }, firstDate) : [],
+    [tab, filtered, interval, metric, start, cutoff, firstDate],
+  );
+  const invalidRange = Boolean(start && end && end < start);
+  const applyRange = (key: Exclude<RangeKey, "custom">) =>
+    setView((previous) => ({ ...previous, ...quickRangeBounds(key), quickRange: key }));
+  const setDate = (bound: keyof Range, value: string) =>
+    setView((previous) => ({ ...previous, [bound]: value, quickRange: "custom" }));
+  const changeInterval = (next: Interval) => {
+    setView((previous) => {
+      if (previous.interval === next) return previous;
+      if (next === "year" && previous.quickRange === "last-12-months") {
+        return { ...previous, interval: next, ...quickRangeBounds("all"), quickRange: "all" };
+      }
+      return { ...previous, interval: next };
+    });
   };
-  const clearFilters = () => {
-    applyQuickRange("all");
-    setCategories([]);
-  };
-
-  const categoryOptions = useMemo(() => getCategories(), [getCategories]);
-  const selectedCategoryDetails = useMemo(() => {
-    if (!categories.length) return [] as Array<{ name: string; type?: "income" | "expense" }>;
-    const byName = new Map(categoryOptions.map((c) => [c.name, c]));
-    return categories
-      .map((name) => {
-        const trimmed = name.trim();
-        const match = byName.get(trimmed);
-        return match ? { name: match.name, type: match.type } : { name: trimmed };
-      })
-      .filter((item) => item.name)
-      .sort((a, b) => a.name.localeCompare(b.name));
-  }, [categories, categoryOptions]);
 
   async function onRefresh() {
     setIsRefreshing(true);
     try {
       await refresh();
-      setLastUpdated(Date.now());
     } finally {
       setIsRefreshing(false);
     }
   }
 
-  // no fetching here – data comes from cache
-
-  // Existing filtered series for the bar charts (respects start/end + category)
-  const filtered = useMemo<Tx[]>(() => {
-    return all.filter((r) => {
-      if (start && r.date < start) return false;
-      if (end && r.date > end) return false;
-      if (categories.length && !categories.includes(r.category)) return false;
-      return true;
-    });
-  }, [all, start, end, categories]);
-
-  const today = new Date();
-  const todayISO = toDateInputValue(today);
-  const cutoffISO = end && end < todayISO ? end : todayISO;
-  const series: Point[] = useMemo(() => {
-    if (filtered.length === 0) return [];
-    const by = new Map<string, Point>();
-    for (const r of filtered as Tx[]) {
-      const key = ym(r.date);
-      const p = by.get(key) ?? { month: key, income: 0, expense: 0, net: 0 };
-      if (r.type === "income") p.income += r.amount;
-      else p.expense += r.amount;
-      p.net = p.income - p.expense;
-      by.set(key, p);
-    }
-    const months = [...by.keys()].sort();
-    const firstMonth = new Date(`${months[0]}-01T00:00:00`);
-    const chartEnd = ym(cutoffISO);
-    const lastMonth = chartEnd > months[months.length - 1] ? chartEnd : months[months.length - 1];
-    const lastDate = new Date(`${lastMonth}-01T00:00:00`);
-    const count = (lastDate.getFullYear() - firstMonth.getFullYear()) * 12
-      + lastDate.getMonth() - firstMonth.getMonth() + 1;
-    return Array.from({ length: count }, (_, offset) => {
-      const month = ym(getMonthBounds(firstMonth, offset).start);
-      return by.get(month) ?? { month, income: 0, expense: 0, net: 0 };
-    });
-  }, [filtered, cutoffISO]);
-
-  const hasIncomeData = useMemo(() => series.some((p) => p.income > 0), [series]);
-  const hasExpenseData = useMemo(() => series.some((p) => p.expense > 0), [series]);
-  const hasNetData = useMemo(() => series.some((p) => p.net !== 0), [series]);
-  const mobileMonthlySeries = useMemo(() => {
-    // Show all months, not just last 12
-    const all = [...series];
-    all.reverse(); // latest first for mobile list
-    return all.map((p) => ({
-      id: p.month,
-      label: formatMonthLabel(p.month),
-      income: p.income ?? 0,
-      expense: p.expense ?? 0,
-      net: p.net ?? 0,
-    }));
-  }, [series]);
-  const mobileMonthlyIncomeMax = useMemo(
-    () => Math.max(0, ...series.map((p) => p.income ?? 0)),
-    [series],
-  );
-  const mobileMonthlyExpenseMax = useMemo(
-    () => Math.max(0, ...series.map((p) => p.expense ?? 0)),
-    [series],
-  );
-  const mobileMonthlyNetMax = useMemo(
-    () => Math.max(0, ...series.map((p) => Math.abs(p.net ?? 0))),
-    [series],
-  );
-
-  const comparison = tab === "monthly" || tab === "annual"
-    ? getMonthlyComparison(
-        all,
-        categories,
-        new Date(`${cutoffISO}T00:00:00`),
-        tab,
-        today,
-      )
-    : null;
-
-  // Category breakdowns based on current filters
-  const incomeCats = useMemo(() => {
-    const by = new Map<string, number>();
-    for (const r of filtered) {
-      if (r.type !== "income") continue;
-      by.set(r.category, (by.get(r.category) || 0) + r.amount);
-    }
-    return [...by.entries()].map(([category, amount]) => ({ category, amount }));
-  }, [filtered]);
-
-  const expenseCats = useMemo(() => {
-    const by = new Map<string, number>();
-    for (const r of filtered) {
-      if (r.type !== "expense") continue;
-      by.set(r.category, (by.get(r.category) || 0) + r.amount);
-    }
-    return [...by.entries()].map(([category, amount]) => ({ category, amount }));
-  }, [filtered]);
-  const incomeCategoryRows = useMemo(() => prepareCategoryRows(incomeCats), [incomeCats]);
-  const expenseCategoryRows = useMemo(() => prepareCategoryRows(expenseCats), [expenseCats]);
-  const incomeCategoryMax = useMemo(
-    () => Math.max(0, ...incomeCategoryRows.map((row) => row.amount)),
-    [incomeCategoryRows],
-  );
-  const expenseCategoryMax = useMemo(
-    () => Math.max(0, ...expenseCategoryRows.map((row) => row.amount)),
-    [expenseCategoryRows],
-  );
-
-  // Totals across the entire filtered period (used as primary KPI values)
-  const totals = useMemo(() => {
-    let totalIncome = 0;
-    let totalExpense = 0;
-    for (const r of filtered) {
-      if (r.type === "income") totalIncome += r.amount;
-      else totalExpense += r.amount;
-    }
-    const net = totalIncome - totalExpense;
-    return { totalIncome, totalExpense, net };
-  }, [filtered]);
-
-  // Savings rate over the filtered period (net ÷ income)
-  const periodRate = useMemo(() => {
-    return totals.totalIncome > 0 ? totals.net / totals.totalIncome : null;
-  }, [totals]);
-
-  // (Overview removed) – no deltas computation needed
-
-  // Annual aggregation (respects start/end + category like monthly)
-  const annualSeries: YearPoint[] = useMemo<YearPoint[]>(() => {
-    const by = new Map<string, YearPoint>();
-    for (const r of filtered) {
-      const key = r.date.slice(0, 4); // YYYY
-      const p = by.get(key) ?? { year: key, income: 0, expense: 0, net: 0 };
-      if (r.type === "income") p.income += r.amount;
-      else p.expense += r.amount;
-      p.net = p.income - p.expense;
-      by.set(key, p);
-    }
-    return [...by.values()].sort((a, b) => a.year.localeCompare(b.year));
-  }, [filtered]);
-  const mobileAnnualSeries = useMemo(() => {
-    const recent = annualSeries.slice(-10);
-    recent.reverse();
-    return recent.map((p) => ({
-      id: p.year,
-      label: p.year,
-      income: p.income ?? 0,
-      expense: p.expense ?? 0,
-      net: p.net ?? 0,
-    }));
-  }, [annualSeries]);
-  const mobileAnnualIncomeMax = useMemo(
-    () => Math.max(0, ...mobileAnnualSeries.map((row) => row.income)),
-    [mobileAnnualSeries],
-  );
-  const mobileAnnualExpenseMax = useMemo(
-    () => Math.max(0, ...mobileAnnualSeries.map((row) => row.expense)),
-    [mobileAnnualSeries],
-  );
-  const mobileAnnualNetMax = useMemo(
-    () => Math.max(0, ...mobileAnnualSeries.map((row) => Math.abs(row.net))),
-    [mobileAnnualSeries],
-  );
-
-  // Annual savings rate (net / income)
-  const annualRateData = useMemo(() => {
-    return annualSeries.map((p) => ({
-      year: p.year,
-      rate: p.income > 0 ? p.net / p.income : null,
-    }));
-  }, [annualSeries]);
-
-  const hasAnnualIncomeData = useMemo(() => annualSeries.some((p) => p.income > 0), [annualSeries]);
-  const hasAnnualExpenseData = useMemo(() => annualSeries.some((p) => p.expense > 0), [annualSeries]);
-  const hasAnnualNetData = useMemo(() => annualSeries.some((p) => p.net !== 0), [annualSeries]);
-  const hasAnnualRateData = useMemo(() => annualRateData.some((p) => p.rate != null), [annualRateData]);
-
-  // --- YoY cumulative net (Jan..Dec). Ignores start/end; applies category filter.
-  const yoyData = useMemo(() => {
-    const now = new Date();
-    const thisYear = now.getFullYear();
-    const lastYear = thisYear - 1;
-    const cutoffIdx = now.getMonth(); // 0-based: current month index
-
-    // monthly nets for both years (12 buckets each)
-    const monthly: Record<number, number[]> = {
-      [thisYear]: Array(12).fill(0),
-      [lastYear]: Array(12).fill(0),
-    };
-
-    for (const r of all) {
-      const y = Number(r.date.slice(0, 4));
-      if (y !== thisYear && y !== lastYear) continue;
-      if (categories.length && !categories.includes(r.category)) continue;
-      const mIdx = Number(r.date.slice(5, 7)) - 1; // 0..11
-      const delta = r.type === "income" ? r.amount : -r.amount;
-      monthly[y][mIdx] += delta;
-    }
-
-    // cumulative series
-    const cumThis: (number | null)[] = Array(12).fill(null);
-    const cumLast: number[] = Array(12).fill(0);
-    let accT = 0,
-      accL = 0;
-    for (let i = 0; i < 12; i++) {
-      accL += monthly[lastYear][i] || 0; // full year
-      cumLast[i] = accL;
-
-      if (i <= cutoffIdx) {
-        // YTD only
-        accT += monthly[thisYear][i] || 0;
-        cumThis[i] = accT;
-      } else {
-        cumThis[i] = null; // makes the line stop after current month
-      }
-    }
-
-    return Array.from({ length: 12 }, (_, i) => ({
-      label: MONTHS[i], // Jan..Dec
-      thisYear: cumThis[i],
-      lastYear: cumLast[i],
-    }));
-  }, [all, categories]);
-
-  const hasYoyData = useMemo(() =>
-    yoyData.some((d) => ((d.thisYear ?? 0) !== 0) || ((d.lastYear ?? 0) !== 0)),
-  [yoyData]);
-
-  const renderMobileList = (
-    rows: Array<{ id: string; label: string; value: number }>,
-    options: {
-      max: number;
-      getBarColor: (value: number) => string;
-      getValueClass?: (value: number) => string;
-    },
-  ) => {
-    if (!rows.length) {
-      return <div className="text-sm text-slate-500">No data</div>;
-    }
-
-    return (
-      <div className="max-h-96 overflow-y-auto">
-        <ul className="space-y-3">
-          {rows.map((row) => {
-            const pct =
-              options.max > 0 ? Math.min(100, (Math.abs(row.value) / options.max) * 100) : 0;
-            return (
-              <li key={row.id} className="space-y-1">
-                <div className="flex items-baseline justify-between text-sm">
-                  <span className="text-slate-600">{row.label}</span>
-                  <span
-                    className={`font-medium tabular-nums ${options.getValueClass?.(row.value) ?? ""}`}
-                  >
-                    {fmtUSD(row.value)}
-                  </span>
-                </div>
-                <div className="h-2 w-full overflow-hidden rounded bg-slate-200">
-                  <div
-                    aria-hidden="true"
-                    className="h-full rounded"
-                    style={{
-                      width: `${pct}%`,
-                      backgroundColor: options.getBarColor(row.value),
-                    }}
-                  />
-                </div>
-              </li>
-            );
-          })}
-        </ul>
-      </div>
-    );
-  };
-
-
   return (
-    <div className="space-y-6">
-      <PageHeader lastUpdated={lastUpdated} onRefresh={onRefresh} isRefreshing={isRefreshing} />
-      {/* Filters – desktop */}
-      <div className="sticky top-0 z-10 bg-white/90 backdrop-blur supports-[backdrop-filter]:bg-white/70 border-b py-2 hidden md:block">
-        <nav className="text-sm" role="tablist" aria-label="Analytics sections">
-          <div className="flex gap-4">
-            {([
-              ["monthly", "Monthly"],
-              ["annual", "Annual"],
-              ["breakdown", "Breakdown"],
-              ["compare", "Comparison"],
-            ] as Array<[Tab, string]>).map(([key, label]) => (
-              <button
-                key={key}
-                role="tab"
-                aria-selected={tab === key}
-                onClick={() => setTab(key)}
-                className={`-mb-px border-b-2 px-1.5 pb-2 transition-colors ${
-                  tab === key
-                    ? "border-slate-900 text-slate-900 font-medium"
-                    : "border-transparent text-slate-500 hover:text-slate-700"
-                }`}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
-        </nav>
-
-        {tab !== "compare" && (
-          <div className="mt-3 flex flex-wrap gap-3 items-end">
-            <div className="grid w-44">
-              <label className="text-sm">Start</label>
-              <input
-                type="date"
-                className="border rounded px-3 py-2"
-                value={start}
-                onChange={(e) => {
-                  setQuickRange("custom");
-                  setStart(e.target.value);
-                }}
-              />
-            </div>
-            <div className="grid w-44">
-              <label className="text-sm">End</label>
-              <input
-                type="date"
-                className="border rounded px-3 py-2"
-                value={end}
-                onChange={(e) => {
-                  setQuickRange("custom");
-                  setEnd(e.target.value);
-                }}
-              />
-            </div>
-            <div className="grid w-56">
-              <label className="text-sm">Category</label>
-              <CategorySelect
-                multiple
-                value={categories}
-                onChange={setCategories}
-                options={getCategories()}
-                className="w-full"
-                placeholder="All Categories"
-              />
-            </div>
-            <div className="flex flex-wrap items-center gap-2 basis-full">
-              {QUICK_RANGE_OPTIONS.map((opt) => (
-                <button
-                  key={opt.key}
-                  type="button"
-                  onClick={() => applyQuickRange(opt.key)}
-                  className={`rounded-full border px-3 py-1 text-sm transition ${
-                    quickRange === opt.key
-                      ? "bg-slate-900 text-white border-slate-900"
-                      : "bg-white text-slate-600 hover:bg-slate-50"
-                  }`}
-                  aria-pressed={quickRange === opt.key}
-                >
-                  {opt.label}
-                </button>
-              ))}
-              <button
-                type="button"
-                onClick={clearFilters}
-                className="rounded-full border border-slate-200 px-3 py-1 text-sm text-slate-600 transition hover:bg-slate-50"
-              >
-                Clear filters
-              </button>
-            </div>
-          </div>
-        )}
-      </div>
-
-      {/* Filters – mobile collapsible */}
-      <MobileAnalyticsFilters
-        start={start}
-        setStart={setStart}
-        end={end}
-        setEnd={setEnd}
-        categories={categories}
-        setCategories={setCategories}
-        getCategories={getCategories}
-        tab={tab}
-        setTab={setTab}
-        quickRange={quickRange}
-        setQuickRange={setQuickRange}
-        applyQuickRange={applyQuickRange}
-        onClearFilters={clearFilters}
-      />
-
-      {selectedCategoryDetails.length > 0 && tab !== "compare" ? (
-        <div className="text-xs sm:text-sm text-slate-600 flex flex-wrap items-start gap-1 sm:gap-2">
-          <span className="text-slate-500">Categories:</span>
-          <div className="flex flex-wrap gap-1.5 sm:gap-2">
-            {selectedCategoryDetails.map((item) => (
-              <span
-                key={item.name}
-                className="inline-flex items-center gap-1 rounded-full bg-slate-100 px-2 py-0.5 text-[11px] sm:text-xs text-slate-700"
-              >
-                {item.type ? (
-                  <span
-                    className={`inline-block h-1.5 w-1.5 rounded-full ${
-                      item.type === "income" ? "bg-emerald-500" : "bg-rose-500"
-                    }`}
-                  />
-                ) : null}
-                <span>{item.name}</span>
-              </span>
-            ))}
-          </div>
-        </div>
-      ) : null}
-
-      {comparison && (
-        <section className="space-y-3">
-          <h3 className="text-sm font-medium text-slate-700">Selected period totals</h3>
-          <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-            <Metric label="Income" value={fmtUSD(totals.totalIncome)} color="text-emerald-600" />
-            <Metric label="Expense" value={fmtUSD(totals.totalExpense)} color="text-rose-600" />
-            <Metric label="Net" value={fmtUSD(totals.net)} color={totals.net < 0 ? "text-rose-600" : "text-emerald-600"} />
-            <Metric label="Savings rate" value={formatRate(periodRate)} />
-          </div>
-          <div className="rounded-lg border bg-white p-3">
-            <h3 className="text-sm font-medium text-slate-900">
-              {tab === "monthly" ? "Month-to-date comparison" : "Latest complete month vs. monthly average"}
-            </h3>
-            {isLoading && !lastSyncAt ? (
-              <p role="status" className="mt-1 text-xs text-slate-600">Loading comparison…</p>
-            ) : comparison.baseline && comparison.currentTotals && comparison.baselineTotals ? (
-              <>
-                <p className="mt-1 text-xs text-slate-600">
-                  {formatDateRange(comparison.current, true)} vs. {formatDateRange(comparison.baseline, true)}
-                  {tab === "annual" && ` (${comparison.months}-month average)`}
-                </p>
-                <div className="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-4">
-                  {(["income", "expense", "net", "savings rate"] as const).map((metric) => {
-                    const current = comparison.currentTotals;
-                    const baseline = comparison.baselineTotals;
-                    if (!current || !baseline) return null;
-                    const label = metric.charAt(0).toUpperCase() + metric.slice(1);
-                    const isRate = metric === "savings rate";
-                    const currentValue = isRate ? savingsRate(current) : current[metric];
-                    const baseValue = isRate ? savingsRate(baseline) : baseline[metric];
-                    const format = isRate ? formatRate : (value: number | null) => fmtUSD(value ?? 0);
-                    const diff = currentValue != null && baseValue != null ? currentValue - baseValue : null;
-                    const percentChange = diff !== null && baseValue ? diff / Math.abs(baseValue) : null;
-                    return (
-                      <div key={metric} className="text-sm">
-                        <p className="text-xs text-slate-500">{label}</p>
-                        <p className="tabular-nums">{format(currentValue)} vs. {format(baseValue)}</p>
-                        {diff !== null && (
-                          <p className="text-xs tabular-nums text-slate-600">
-                            {isRate
-                              ? `${diff > 0 ? "+" : ""}${(diff * 100).toFixed(1)} pp`
-                              : percentChange !== null
-                                ? `${diff > 0 ? "+" : ""}${percentFormatter(percentChange)}`
-                                : `${diff > 0 ? "+" : ""}${fmtUSD(diff, 2)}`}
-                          </p>
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
-              </>
-            ) : (
-              <p className="mt-1 text-xs text-slate-600">
-                No recorded history for {tab === "monthly" ? "the prior period" : "a monthly average"}.
-              </p>
-            )}
-          </div>
-        </section>
+    <div className="space-y-5">
+      {tab !== "compare" && (
+        <PageHeader lastUpdated={lastSyncAt ?? null} onRefresh={onRefresh} isRefreshing={isRefreshing} />
       )}
-
-      {/* KPI cards for Breakdown: show totals and top categories */}
-      {tab === "breakdown" && (
-        <section className="grid gap-3 sm:grid-cols-4">
-          {(() => {
-            const totalInc = totals.totalIncome;
-            const totalExp = totals.totalExpense;
-            const topIncome = [...incomeCats]
-              .sort((a, b) => (b.amount || 0) - (a.amount || 0))
-              .slice(0, 3);
-            const topExpense = [...expenseCats]
-              .sort((a, b) => (b.amount || 0) - (a.amount || 0))
-              .slice(0, 3);
-
-            return (
-              <>
-                {/* Income */}
-                <div className="rounded-lg border bg-white p-3">
-                  <div className="text-xs text-slate-500">Income</div>
-                  <div className="text-lg font-semibold text-emerald-600">{fmtUSD(totalInc)}</div>
-                  <div className="mt-1 space-y-0.5 text-xs text-slate-600">
-                    {totalInc > 0 && topIncome.length > 0 ? (
-                      topIncome.map((x) => (
-                        <div key={x.category}>
-                          {x.category}: {fmtUSD(x.amount)} ({percentFormatter(x.amount / totalInc)})
-                        </div>
-                      ))
-                    ) : (
-                      <div className="text-slate-500">No income</div>
-                    )}
-                  </div>
-                </div>
-
-                {/* Expense */}
-                <div className="rounded-lg border bg-white p-3">
-                  <div className="text-xs text-slate-500">Expense</div>
-                  <div className="text-lg font-semibold text-rose-600">{fmtUSD(totalExp)}</div>
-                  <div className="mt-1 space-y-0.5 text-xs text-slate-600">
-                    {totalExp > 0 && topExpense.length > 0 ? (
-                      topExpense.map((x) => (
-                        <div key={x.category}>
-                          {x.category}: {fmtUSD(x.amount)} ({percentFormatter(x.amount / totalExp)})
-                        </div>
-                      ))
-                    ) : (
-                      <div className="text-slate-500">No expenses</div>
-                    )}
-                  </div>
-                </div>
-
-                {/* Net */}
-                <div className="rounded-lg border bg-white p-3">
-                  <div className="text-xs text-slate-500">Net</div>
-                  <div className={`text-lg font-semibold ${totals.net >= 0 ? "text-emerald-600" : "text-rose-600"}`}>
-                    {fmtUSD(totals.net)}
-                  </div>
-                </div>
-
-                {/* Savings rate */}
-                <div className="rounded-lg border bg-white p-3">
-                  <div className="text-xs text-slate-500">Savings rate</div>
-                  <div className={`text-lg font-semibold ${periodRate != null && periodRate >= 0 ? "text-emerald-600" : "text-rose-600"}`}>
-                    {periodRate == null ? "—" : percentFormatter(periodRate)}
-                  </div>
-                </div>
-              </>
-            );
-          })()}
-        </section>
-      )}
-
-      {/* Monthly Income */}
-      {tab === "monthly" && hasIncomeData && (
-        <>
-          <div className="hidden md:block p-4 rounded-lg border bg-white">
-            <h3 className="font-medium mb-2">Monthly total income</h3>
-            <div className="h-64">
-              <ResponsiveContainer width="100%" height="100%">
-                <BarChart data={series} margin={{ left: 16, right: 8, top: 8, bottom: 8 }}>
-                  <CartesianGrid strokeDasharray="3 3" />
-                  <XAxis dataKey="month" />
-                  <YAxis
-                    width={Math.max(
-                      MIN_Y_AXIS,
-                      estimateYAxisWidthFromMax(
-                        Math.max(0, ...series.map((p) => p.income || 0)),
-                        fmtUSD,
-                      ),
-                    )}
-                    tickFormatter={(v: number) => fmtUSD(v)}
-                  />
-                  <Tooltip formatter={formatTooltipValue} />
-                  <Bar dataKey="income" fill={COL.income} radius={[4, 4, 0, 0]} />
-                </BarChart>
-              </ResponsiveContainer>
-            </div>
-          </div>
-          <div className="md:hidden p-4 rounded-lg border bg-white">
-            <h3 className="font-medium mb-2">Monthly total income</h3>
-            {renderMobileList(
-              mobileMonthlySeries.map((row) => ({
-                id: `${row.id}-income`,
-                label: row.label,
-                value: row.income,
-              })),
-              {
-                max: mobileMonthlyIncomeMax,
-                getBarColor: () => COL.income,
-                getValueClass: () => "text-emerald-600",
-              },
-            )}
-          </div>
-        </>
-      )}
-
-      {/* Monthly Expenses */}
-      {tab === "monthly" && hasExpenseData && (
-        <>
-          <div className="hidden md:block p-4 rounded-lg border bg-white">
-            <h3 className="font-medium mb-2">Monthly total expenses</h3>
-            <div className="h-64">
-              <ResponsiveContainer width="100%" height="100%">
-                <BarChart data={series} margin={{ left: 16, right: 8, top: 8, bottom: 8 }}>
-                  <CartesianGrid strokeDasharray="3 3" />
-                  <XAxis dataKey="month" />
-                  <YAxis
-                    width={Math.max(
-                      MIN_Y_AXIS,
-                      estimateYAxisWidthFromMax(
-                        Math.max(0, ...series.map((p) => p.expense || 0)),
-                        fmtUSD,
-                      ),
-                    )}
-                    tickFormatter={(v: number) => fmtUSD(v)}
-                  />
-                  <Tooltip formatter={formatTooltipValue} />
-                  <Bar dataKey="expense" fill={COL.expense} radius={[4, 4, 0, 0]} />
-                </BarChart>
-              </ResponsiveContainer>
-            </div>
-          </div>
-          <div className="md:hidden p-4 rounded-lg border bg-white">
-            <h3 className="font-medium mb-2">Monthly total expenses</h3>
-            {renderMobileList(
-              mobileMonthlySeries.map((row) => ({
-                id: `${row.id}-expense`,
-                label: row.label,
-                value: row.expense,
-              })),
-              {
-                max: mobileMonthlyExpenseMax,
-                getBarColor: () => COL.expense,
-                getValueClass: () => "text-rose-600",
-              },
-            )}
-          </div>
-        </>
-      )}
-
-      {/* Monthly Net */}
-      {tab === "monthly" && hasNetData && (
-        <>
-          <div className="hidden md:block p-4 rounded-lg border bg-white">
-            <h3 className="font-medium mb-2">Monthly net</h3>
-            <div className="h-64">
-              <ResponsiveContainer width="100%" height="100%">
-                <BarChart data={series} margin={{ left: 16, right: 8, top: 8, bottom: 8 }}>
-                  <CartesianGrid strokeDasharray="3 3" />
-                  <XAxis dataKey="month" />
-                  <YAxis
-                    width={Math.max(
-                      MIN_Y_AXIS,
-                      estimateYAxisWidthFromMax(
-                        Math.max(0, ...series.map((p) => Math.abs(p.net || 0))),
-                        fmtUSD,
-                      ),
-                    )}
-                    tickFormatter={(v: number) => fmtUSD(v)}
-                  />
-                  <Tooltip formatter={formatTooltipValue} />
-                  <Bar dataKey="net" fill={COL.net} radius={[4, 4, 0, 0]} />
-                </BarChart>
-              </ResponsiveContainer>
-            </div>
-          </div>
-          <div className="md:hidden p-4 rounded-lg border bg-white">
-            <h3 className="font-medium mb-2">Monthly net</h3>
-            {renderMobileList(
-              mobileMonthlySeries.map((row) => ({
-                id: `${row.id}-net`,
-                label: row.label,
-                value: row.net,
-              })),
-              {
-                max: mobileMonthlyNetMax,
-                getBarColor: (value) => (value >= 0 ? COL.income : COL.expense),
-                getValueClass: (value) =>
-                  value > 0 ? "text-emerald-600" : value < 0 ? "text-rose-600" : "text-slate-600",
-              },
-            )}
-          </div>
-        </>
-      )}
-
-      {/* Annual Income */}
-      {tab === "annual" && hasAnnualIncomeData && (
-        <>
-          <div className="hidden md:block p-4 rounded-lg border bg-white">
-            <h3 className="font-medium mb-2">Annual total income</h3>
-            <div className="h-64">
-              <ResponsiveContainer width="100%" height="100%">
-                <BarChart data={annualSeries} margin={{ left: 16, right: 8, top: 8, bottom: 8 }}>
-                  <CartesianGrid strokeDasharray="3 3" />
-                  <XAxis dataKey="year" />
-                  <YAxis
-                    width={Math.max(
-                      MIN_Y_AXIS,
-                      estimateYAxisWidthFromMax(
-                        Math.max(0, ...annualSeries.map((p) => p.income || 0)),
-                        fmtUSD,
-                      ),
-                    )}
-                    tickFormatter={(v: number) => fmtUSD(v)}
-                  />
-                  <Tooltip formatter={formatTooltipValue} />
-                  <Bar dataKey="income" fill={COL.income} radius={[4, 4, 0, 0]} />
-                </BarChart>
-              </ResponsiveContainer>
-            </div>
-          </div>
-          <div className="md:hidden p-4 rounded-lg border bg-white">
-            <h3 className="font-medium mb-2">Annual total income</h3>
-            {renderMobileList(
-              mobileAnnualSeries.map((row) => ({
-                id: `${row.id}-income`,
-                label: row.label,
-                value: row.income,
-              })),
-              {
-                max: mobileAnnualIncomeMax,
-                getBarColor: () => COL.income,
-                getValueClass: () => "text-emerald-600",
-              },
-            )}
-          </div>
-        </>
-      )}
-
-      {/* Annual Expenses */}
-      {tab === "annual" && hasAnnualExpenseData && (
-        <>
-          <div className="hidden md:block p-4 rounded-lg border bg-white">
-            <h3 className="font-medium mb-2">Annual total expenses</h3>
-            <div className="h-64">
-              <ResponsiveContainer width="100%" height="100%">
-                <BarChart data={annualSeries} margin={{ left: 16, right: 8, top: 8, bottom: 8 }}>
-                  <CartesianGrid strokeDasharray="3 3" />
-                  <XAxis dataKey="year" />
-                  <YAxis
-                    width={Math.max(
-                      MIN_Y_AXIS,
-                      estimateYAxisWidthFromMax(
-                        Math.max(0, ...annualSeries.map((p) => p.expense || 0)),
-                        fmtUSD,
-                      ),
-                    )}
-                    tickFormatter={(v: number) => fmtUSD(v)}
-                  />
-                  <Tooltip formatter={formatTooltipValue} />
-                  <Bar dataKey="expense" fill={COL.expense} radius={[4, 4, 0, 0]} />
-                </BarChart>
-              </ResponsiveContainer>
-            </div>
-          </div>
-          <div className="md:hidden p-4 rounded-lg border bg-white">
-            <h3 className="font-medium mb-2">Annual total expenses</h3>
-            {renderMobileList(
-              mobileAnnualSeries.map((row) => ({
-                id: `${row.id}-expense`,
-                label: row.label,
-                value: row.expense,
-              })),
-              {
-                max: mobileAnnualExpenseMax,
-                getBarColor: () => COL.expense,
-                getValueClass: () => "text-rose-600",
-              },
-            )}
-          </div>
-        </>
-      )}
-
-      {/* Annual Net */}
-      {tab === "annual" && hasAnnualNetData && (
-        <>
-          <div className="hidden md:block p-4 rounded-lg border bg-white">
-            <h3 className="font-medium mb-2">Annual net</h3>
-            <div className="h-64">
-              <ResponsiveContainer width="100%" height="100%">
-                <BarChart data={annualSeries} margin={{ left: 16, right: 8, top: 8, bottom: 8 }}>
-                  <CartesianGrid strokeDasharray="3 3" />
-                  <XAxis dataKey="year" />
-                  <YAxis
-                    width={Math.max(
-                      MIN_Y_AXIS,
-                      estimateYAxisWidthFromMax(
-                        Math.max(0, ...annualSeries.map((p) => Math.abs(p.net || 0))),
-                        fmtUSD,
-                      ),
-                    )}
-                    tickFormatter={(v: number) => fmtUSD(v)}
-                  />
-                  <Tooltip formatter={formatTooltipValue} />
-                  <Bar dataKey="net" fill={COL.net} radius={[4, 4, 0, 0]} />
-                </BarChart>
-              </ResponsiveContainer>
-            </div>
-          </div>
-          <div className="md:hidden p-4 rounded-lg border bg-white">
-            <h3 className="font-medium mb-2">Annual net</h3>
-            {renderMobileList(
-              mobileAnnualSeries.map((row) => ({
-                id: `${row.id}-net`,
-                label: row.label,
-                value: row.net,
-              })),
-              {
-                max: mobileAnnualNetMax,
-                getBarColor: (value) => (value >= 0 ? COL.income : COL.expense),
-                getValueClass: (value) =>
-                  value > 0 ? "text-emerald-600" : value < 0 ? "text-rose-600" : "text-slate-600",
-              },
-            )}
-          </div>
-        </>
-      )}
-
-      {/* Annual Savings Rate */}
-      {tab === "annual" && hasAnnualRateData && (
-      <div className="p-4 rounded-lg border bg-white">
-        <h3 className="font-medium mb-2">Annual savings rate</h3>
-        <div className="h-64">
-          <ResponsiveContainer width="100%" height="100%">
-            <LineChart data={annualRateData} margin={{ left: 16, right: 8, top: 8, bottom: 8 }}>
-              <CartesianGrid strokeDasharray="3 3" />
-              <XAxis dataKey="year" />
-              <YAxis
-                width={Math.max(
-                  MIN_Y_AXIS,
-                  estimateYAxisWidthFromMax(
-                    Math.max(
-                      0,
-                      ...annualRateData.map((d) => (d.rate == null ? 0 : Math.abs(d.rate))),
-                    ),
-                    (n) => percentFormatter(n),
-                  ),
-                )}
-                tickFormatter={(v: number) => percentFormatter(v)}
-              />
-              <Tooltip content={<RateTooltip />} />
-              <Line
-                type="monotone"
-                dataKey="rate"
-                stroke={COL.net}
-                strokeWidth={2}
-                dot={false}
-                connectNulls
-              />
-            </LineChart>
-          </ResponsiveContainer>
-        </div>
-      </div>
-      )}
-
-      {/* NEW: YoY cumulative net (YTD) */}
-      {tab === "annual" && (
-      <div className="p-4 rounded-lg border bg-white">
-        <h3 className="font-medium mb-2">YoY cumulative net (YTD)</h3>
-        <div className="text-xs text-neutral-500 mb-2">
-          Category filter applies; date range is ignored for this comparison.
-        </div>
-        {hasYoyData ? (
-          <div className="h-64">
-            <ResponsiveContainer width="100%" height="100%">
-              <LineChart data={yoyData} margin={{ left: 16, right: 8, top: 8, bottom: 8 }}>
-                <CartesianGrid strokeDasharray="3 3" />
-                <XAxis dataKey="label" />
-                <YAxis
-                  width={Math.max(
-                    MIN_Y_AXIS,
-                    estimateYAxisWidthFromMax(
-                      Math.max(
-                        0,
-                        ...yoyData
-                          .map((d) => [d.thisYear, d.lastYear])
-                          .flat()
-                          .filter((x) => x != null)
-                          .map((x) => Math.abs(x as number)),
-                      ),
-                      fmtUSD,
-                    ),
-                  )}
-                  tickFormatter={(v: number) => fmtUSD(v)}
-                />
-                <Tooltip formatter={formatTooltipValue} />
-                <Legend />
-                <Line
-                  type="monotone"
-                  dataKey="thisYear"
-                  name={`${new Date().getFullYear()} YTD`}
-                  stroke={COL.net}
-                  strokeWidth={2}
-                  dot={false}
-                  connectNulls={false}
-                />
-                <Line
-                  type="monotone"
-                  dataKey="lastYear"
-                  name={`${new Date().getFullYear() - 1} (full)`}
-                  stroke="#9ca3af"
-                  strokeWidth={2}
-                  strokeDasharray="5 5"
-                  dot={false}
-                />
-              </LineChart>
-            </ResponsiveContainer>
-          </div>
-        ) : (
-          <div className="text-sm text-neutral-500">No data for selected filters.</div>
-        )}
-      </div>
-      )}
-
-      {/* Category breakdown (based on filters) */}
-      {tab === "breakdown" && (
-        <section className="grid gap-6 lg:grid-cols-2">
-          {/* Income by category */}
-          <div className="p-4 rounded-lg border bg-white">
-            <h3 className="font-medium mb-2">Income by category</h3>
-            {incomeCategoryRows.length === 0 ? (
-              <div className="text-sm text-neutral-500">No data yet.</div>
-            ) : (
-              <>
-                {(() => {
-                  const { height, yAxisWidth } = getCategoryChartSizing(incomeCategoryRows);
-                  return (
-                    <div className="hidden md:block" style={{ height }}>
-                      <ResponsiveContainer width="100%" height="100%">
-                        <BarChart
-                          layout="vertical"
-                          data={incomeCategoryRows.map((row) => ({
-                            name: row.label,
-                            amount: row.amount,
-                          }))}
-                          margin={{ left: 16, right: 16, top: 8, bottom: 8 }}
-                        >
-                          <CartesianGrid strokeDasharray="3 3" />
-                          <XAxis type="number" tickFormatter={(v: number) => fmtUSD(Number(v))} />
-                          <YAxis type="category" dataKey="name" width={yAxisWidth} tick={{ fontSize: 12 }} />
-                          <Tooltip formatter={formatTooltipValue} />
-                          <Bar dataKey="amount" fill={COL.income} radius={[0, 4, 4, 0]} />
-                        </BarChart>
-                      </ResponsiveContainer>
-                    </div>
-                  );
-                })()}
-                <div className="md:hidden">
-                  {renderMobileList(
-                    incomeCategoryRows.map((row) => ({
-                      id: row.id,
-                      label: row.label,
-                      value: row.amount,
-                    })),
-                    {
-                      max: incomeCategoryMax,
-                      getBarColor: () => COL.income,
-                      getValueClass: () => "text-emerald-600",
-                    },
-                  )}
-                </div>
-              </>
-            )}
-          </div>
-
-          {/* Expense by category */}
-          <div className="p-4 rounded-lg border bg-white">
-            <h3 className="font-medium mb-2">Expense by category</h3>
-            {expenseCategoryRows.length === 0 ? (
-              <div className="text-sm text-neutral-500">No data yet.</div>
-            ) : (
-              <>
-                {(() => {
-                  const { height, yAxisWidth } = getCategoryChartSizing(expenseCategoryRows);
-                  return (
-                    <div className="hidden md:block" style={{ height }}>
-                      <ResponsiveContainer width="100%" height="100%">
-                        <BarChart
-                          layout="vertical"
-                          data={expenseCategoryRows.map((row) => ({
-                            name: row.label,
-                            amount: row.amount,
-                          }))}
-                          margin={{ left: 16, right: 16, top: 8, bottom: 8 }}
-                        >
-                          <CartesianGrid strokeDasharray="3 3" />
-                          <XAxis type="number" tickFormatter={(v: number) => fmtUSD(Number(v))} />
-                          <YAxis type="category" dataKey="name" width={yAxisWidth} tick={{ fontSize: 12 }} />
-                          <Tooltip formatter={formatTooltipValue} />
-                          <Bar dataKey="amount" fill={COL.expense} radius={[0, 4, 4, 0]} />
-                        </BarChart>
-                      </ResponsiveContainer>
-                    </div>
-                  );
-                })()}
-                <div className="md:hidden">
-                  {renderMobileList(
-                    expenseCategoryRows.map((row) => ({
-                      id: row.id,
-                      label: row.label,
-                      value: row.amount,
-                    })),
-                    {
-                      max: expenseCategoryMax,
-                      getBarColor: () => COL.expense,
-                      getValueClass: () => "text-rose-600",
-                    },
-                  )}
-                </div>
-              </>
-            )}
-          </div>
-        </section>
-      )}
-      {tab === "compare" && <ComparisonTab />}
-    </div>
-  );
-}
-
-// Collapsible mobile filter + tabs for Analytics
-function MobileAnalyticsFilters({
-  start,
-  setStart,
-  end,
-  setEnd,
-  categories,
-  setCategories,
-  getCategories,
-  tab,
-  setTab,
-  quickRange,
-  setQuickRange,
-  applyQuickRange,
-  onClearFilters,
-}: {
-  start: string;
-  setStart: (v: string) => void;
-  end: string;
-  setEnd: (v: string) => void;
-  categories: string[];
-  setCategories: (v: string[]) => void;
-  getCategories: () => { id: string; name: string; type: "income" | "expense" }[];
-  tab: Tab;
-  setTab: (t: Tab) => void;
-  quickRange: QuickRangeKey | "custom";
-  setQuickRange: (key: QuickRangeKey | "custom") => void;
-  applyQuickRange: (key: QuickRangeKey) => void;
-  onClearFilters: () => void;
-}) {
-  const [showFilterPanel, setShowFilterPanel] = useState(false);
-  const showFilters = tab !== "compare";
-
-  return (
-    <div className="md:hidden sticky top-0 z-10 bg-white/90 backdrop-blur supports-[backdrop-filter]:bg-white/70 border-b py-2">
-      <div className="flex gap-2 overflow-x-auto pb-2">
-        {([
-          ["monthly", "Monthly"],
-          ["annual", "Annual"],
-          ["breakdown", "Breakdown"],
-          ["compare", "Comparison"],
-        ] as Array<[Tab, string]>).map(([key, label]) => (
+      <nav aria-label="Analytics views" className="flex flex-wrap gap-2">
+        {([["trends", "Trends"], ["breakdown", "Breakdown"], ["compare", "Compare"]] as const).map(([key, label]) => (
           <button
             key={key}
-            onClick={() => setTab(key as Tab)}
-            className={`rounded-full border px-3 py-1 text-sm transition ${
-              tab === key ? "bg-slate-900 text-white border-slate-900" : "bg-white text-slate-600 hover:bg-slate-50"
-            }`}
+            type="button"
+            aria-pressed={tab === key}
+            className={choiceClass(tab === key)}
+            onClick={() => setView((previous) => ({ ...previous, tab: key }))}
           >
             {label}
           </button>
         ))}
-      </div>
-
-      {showFilters && (
+      </nav>
+      {tab === "compare" ? <ComparisonTab /> : (
         <>
-          <button
-            className="mt-2 w-full rounded border bg-white px-3 py-2 text-left"
-            onClick={() => setShowFilterPanel((v) => !v)}
-          >
-            {showFilterPanel ? "Hide filters" : "Show filters"}
-          </button>
-          {showFilterPanel && (
-            <div className="mt-2 space-y-2">
-              <div className="grid grid-cols-2 gap-2">
-                <input
-                  type="date"
-                  className="border rounded px-3 py-2"
-                  value={start}
-                  onChange={(e) => {
-                    setQuickRange("custom");
-                    setStart(e.target.value);
-                  }}
-                />
-                <input
-                  type="date"
-                  className="border rounded px-3 py-2"
-                  value={end}
-                  onChange={(e) => {
-                    setQuickRange("custom");
-                    setEnd(e.target.value);
-                  }}
-                />
-              </div>
-              <div className="flex flex-wrap gap-2">
-                {QUICK_RANGE_OPTIONS.map((opt) => (
-                  <button
-                    key={opt.key}
-                    type="button"
-                    onClick={() => applyQuickRange(opt.key)}
-                    className={`rounded-full border px-2.5 py-1 text-xs transition ${
-                      quickRange === opt.key
-                        ? "bg-slate-900 text-white border-slate-900"
-                        : "bg-white text-slate-600 hover:bg-slate-50"
-                    }`}
-                    aria-pressed={quickRange === opt.key}
-                  >
-                    {opt.label}
-                  </button>
-                ))}
-              </div>
-              <CategorySelect
-                multiple
-                value={categories}
-                onChange={setCategories}
-                options={getCategories()}
-                className="w-full"
-                placeholder="All Categories"
-              />
-              <button
-                type="button"
-                onClick={() => {
-                  onClearFilters();
-                  setShowFilterPanel(false);
-                }}
-                className="w-full rounded border border-slate-200 px-3 py-2 text-sm text-slate-600 transition hover:bg-slate-50"
-              >
-                Clear filters
-              </button>
+          <section aria-label="Analytics filters" className={panel}>
+            <div className="flex flex-wrap gap-2">
+              {rangeOptions.map(({ key, label }) => (
+                <button key={key} type="button" aria-pressed={quickRange === key} onClick={() => applyRange(key)} className={choiceClass(quickRange === key)}>
+                  {label}
+                </button>
+              ))}
             </div>
-          )}
+            <div className="mt-3 grid gap-3 sm:grid-cols-[repeat(2,minmax(0,10rem))_minmax(0,16rem)]">
+              <label className="grid gap-1 text-sm text-slate-700">
+                Start
+                <input type="date" value={start} className="min-w-0 rounded border border-slate-200 px-2 py-1.5" onChange={(e) => setDate("start", e.target.value)} />
+              </label>
+              <label className="grid gap-1 text-sm text-slate-700">
+                End
+                <input type="date" value={end} className="min-w-0 rounded border border-slate-200 px-2 py-1.5" onChange={(e) => setDate("end", e.target.value)} />
+              </label>
+              <div className="grid min-w-0 gap-1 text-sm text-slate-700">
+                <span>Category</span>
+                <CategorySelect multiple value={categories} onChange={(next) => setView((previous) => ({ ...previous, categories: next }))} options={getCategories()} className="w-full" placeholder="All categories" />
+              </div>
+            </div>
+          </section>
+          {invalidRange ? (
+            <p role="alert" className="text-sm text-rose-700">End date must be on or after the start date.</p>
+          ) : isLoading && !lastSyncAt ? (
+            <p role="status" className="text-sm text-slate-500">Loading analytics…</p>
+          ) : tab === "trends" ? (
+            <>
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div aria-label="Group trend by" role="group" className="flex gap-2">
+                  {(["month", "year"] as const).map((key) => (
+                    <button key={key} type="button" aria-pressed={interval === key} className={choiceClass(interval === key)} onClick={() => changeInterval(key)}>
+                      {key === "month" ? "Month" : "Year"}
+                    </button>
+                  ))}
+                </div>
+                <label className="flex items-center gap-2 text-sm text-slate-700">
+                  Metric
+                  <select className="rounded-md border border-slate-200 bg-white px-2 py-1.5" value={metric} onChange={(e) => setView((previous) => ({ ...previous, metric: e.target.value as Metric }))}>
+                    {metricKeys.map((key) => <option key={key} value={key}>{metrics[key].label}</option>)}
+                  </select>
+                </label>
+              </div>
+              <TrendChart points={points} metric={metric} />
+            </>
+          ) : <Breakdown rows={filtered} range={{ start, end: cutoff }} totals={totals} />}
         </>
       )}
     </div>

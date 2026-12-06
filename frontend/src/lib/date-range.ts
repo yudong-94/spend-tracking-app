@@ -67,6 +67,19 @@ export function getMonthToDateRanges(date: Date) {
   };
 }
 
+export function getYearToDateRanges(date: Date) {
+  const year = date.getFullYear();
+  const month = date.getMonth();
+  const previousDay = Math.min(date.getDate(), new Date(year - 1, month + 1, 0).getDate());
+  return {
+    current: { start: toDateInputValue(new Date(year, 0, 1)), end: toDateInputValue(date) },
+    previous: {
+      start: toDateInputValue(new Date(year - 1, 0, 1)),
+      end: toDateInputValue(new Date(year - 1, month, previousDay)),
+    },
+  };
+}
+
 const shortDate = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", timeZone: "UTC" });
 const datedYear = new Intl.DateTimeFormat(undefined, {
   month: "short",
