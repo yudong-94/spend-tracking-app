@@ -10,6 +10,7 @@ import {
   type Benefit,
   type NewBenefit,
 } from "@/lib/api";
+import { BENEFIT_REWARDS_CATEGORY, benefitRewardDescription, summarizeCardBenefits } from "@/lib/benefits";
 import { fmtUSD } from "@/lib/format";
 
 type EditState = {
@@ -51,7 +52,7 @@ const formatPeriod = (start: string, end: string) => {
 };
 
 export default function BenefitsPage() {
-  const { refresh } = useDataCache();
+  const { refresh, txns } = useDataCache();
 
   const [benefits, setBenefits] = useState<Benefit[]>([]);
   const [isLoading, setIsLoading] = useState(true);
@@ -89,53 +90,10 @@ export default function BenefitsPage() {
 
   const today = new Date().toISOString().slice(0, 10);
 
-  const creditCardSummary = useMemo(() => {
-    const byCard = new Map<
-      string,
-      {
-        cardName: string;
-        used: { count: number; total: number };
-        unused: { count: number; total: number };
-      }
-    >();
-
-    benefits.forEach((benefit) => {
-      const cardName = benefit.creditCard || "No card";
-      const isInValidPeriod =
-        benefit.validPeriodStart &&
-        benefit.validPeriodEnd &&
-        today >= benefit.validPeriodStart &&
-        today <= benefit.validPeriodEnd;
-
-      if (!byCard.has(cardName)) {
-        byCard.set(cardName, {
-          cardName,
-          used: { count: 0, total: 0 },
-          unused: { count: 0, total: 0 },
-        });
-      }
-      const cardData = byCard.get(cardName)!;
-
-      if (!isInValidPeriod) {
-        return; // Always show every card, but only count valid benefits
-      }
-
-      if (benefit.used) {
-        cardData.used.count += 1;
-        cardData.used.total += benefit.amount;
-      } else {
-        cardData.unused.count += 1;
-        cardData.unused.total += benefit.amount;
-      }
-    });
-
-    return Array.from(byCard.values()).sort((a, b) => {
-      // Sort by card name, but put "No card" last
-      if (a.cardName === "No card") return 1;
-      if (b.cardName === "No card") return -1;
-      return a.cardName.localeCompare(b.cardName);
-    });
-  }, [benefits, today]);
+  const creditCardSummary = useMemo(
+    () => summarizeCardBenefits(benefits, txns, today),
+    [benefits, txns, today],
+  );
 
   const startEdit = (benefit: Benefit) => {
     setEditingId(benefit.id);
@@ -281,14 +239,11 @@ export default function BenefitsPage() {
 
       // If marking as used, navigate to Add Transaction with pre-filled data
       if (newUsedState) {
-        const description = benefit.creditCard
-          ? `${benefit.creditCard} - ${benefit.name}`
-          : benefit.name;
         const params = new URLSearchParams({
           type: "income",
-          category: "Credit Card Rewards",
+          category: BENEFIT_REWARDS_CATEGORY,
           amount: benefit.amount.toFixed(2),
-          description: description,
+          description: benefitRewardDescription(benefit),
         });
         navigate(`/add?${params.toString()}`);
       }
@@ -334,49 +289,37 @@ export default function BenefitsPage() {
                     Credit Card
                   </th>
                   <th className="px-4 py-3 text-right text-xs font-semibold text-slate-700 uppercase tracking-wider">
-                    Used
+                    Used in {today.slice(0, 4)}
                   </th>
                   <th className="px-4 py-3 text-right text-xs font-semibold text-slate-700 uppercase tracking-wider">
-                    Unused
+                    Available Now
                   </th>
                   <th className="px-4 py-3 text-right text-xs font-semibold text-slate-700 uppercase tracking-wider">
-                    Total
+                    Current Period Total
                   </th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-200">
-                {creditCardSummary.map((card) => {
-                  const totalUsed = card.used.total;
-                  const totalUnused = card.unused.total;
-                  const totalAmount = totalUsed + totalUnused;
-                  const totalBenefits = card.used.count + card.unused.count;
-
-                  return (
-                    <tr key={card.cardName} className="hover:bg-slate-50">
-                      <td className="px-4 py-3 text-sm font-medium text-slate-900">
-                        {card.cardName}
-                      </td>
-                      <td className="px-4 py-3 text-sm text-right">
-                        <div className="font-medium text-slate-900">{fmtUSD(totalUsed, 2)}</div>
-                        <div className="text-xs text-slate-500">
-                          {card.used.count} benefit{card.used.count !== 1 ? "s" : ""}
-                        </div>
-                      </td>
-                      <td className="px-4 py-3 text-sm text-right">
-                        <div className="font-medium text-emerald-600">{fmtUSD(totalUnused, 2)}</div>
-                        <div className="text-xs text-slate-500">
-                          {card.unused.count} benefit{card.unused.count !== 1 ? "s" : ""}
-                        </div>
-                      </td>
-                      <td className="px-4 py-3 text-sm text-right">
-                        <div className="font-semibold text-slate-900">{fmtUSD(totalAmount, 2)}</div>
-                        <div className="text-xs text-slate-500">
-                          {totalBenefits} benefit{totalBenefits !== 1 ? "s" : ""}
-                        </div>
-                      </td>
-                    </tr>
-                  );
-                })}
+                {creditCardSummary.map((card) => (
+                  <tr key={card.cardName} className="hover:bg-slate-50">
+                    <td className="px-4 py-3 text-sm font-medium text-slate-900">{card.cardName}</td>
+                    <td className="px-4 py-3 text-right text-sm font-medium text-slate-900">
+                      {fmtUSD(card.usedThisYear, 2)}
+                    </td>
+                    <td className="px-4 py-3 text-right text-sm">
+                      <div className="font-medium text-emerald-600">{fmtUSD(card.availableNow, 2)}</div>
+                      <div className="text-xs text-slate-500">
+                        {card.availableCount} benefit{card.availableCount !== 1 ? "s" : ""}
+                      </div>
+                    </td>
+                    <td className="px-4 py-3 text-right text-sm">
+                      <div className="font-semibold text-slate-900">{fmtUSD(card.totalThisPeriod, 2)}</div>
+                      <div className="text-xs text-slate-500">
+                        {card.totalCount} benefit{card.totalCount !== 1 ? "s" : ""}
+                      </div>
+                    </td>
+                  </tr>
+                ))}
               </tbody>
             </table>
           </div>
@@ -691,6 +634,7 @@ export default function BenefitsPage() {
                               <input
                                 type="checkbox"
                                 checked={isUsed}
+                                disabled={today < benefit.validPeriodStart || today > benefit.validPeriodEnd}
                                 onChange={() => handleToggleUsed(benefit)}
                                 className="h-4 w-4 rounded border-slate-300"
                               />

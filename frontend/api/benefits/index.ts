@@ -9,6 +9,7 @@ import {
 } from "../_lib/sheets.js";
 import {
   BENEFITS_SHEET,
+  USAGE_HISTORY_HEADER,
   normalizeBenefit,
   type BenefitCreateInput,
   type BenefitRecord,
@@ -256,58 +257,69 @@ const validateUpdateInput = (
   return { ok: true, id, patch };
 };
 
+function refreshBenefitPeriod(benefit: BenefitRecord, today: string): SheetRowObject {
+  if (!benefit.startDate) return {};
+
+  const current = calculateValidPeriod(
+    benefit.startDate,
+    benefit.cadenceType,
+    benefit.cadenceIntervalDays,
+    today,
+  );
+  const patch: SheetRowObject = {};
+
+  if (!benefit.usageHistory) {
+    const legacyPeriod = benefit.validPeriodStart;
+    const wasUsed = benefit.used && legacyPeriod && legacyPeriod <= today;
+    const updatedAt = new Date(benefit.updatedAt ?? "");
+    const updatedDate = Number.isNaN(updatedAt.getTime()) ? "" : updatedAt.toISOString().slice(0, 10);
+    const legacyDate = updatedDate >= legacyPeriod && updatedDate <= benefit.validPeriodEnd && updatedDate <= today
+      ? updatedDate
+      : legacyPeriod;
+    patch[USAGE_HISTORY_HEADER] = JSON.stringify({
+      trackedFrom: wasUsed ? legacyPeriod : current.start,
+      redemptions: wasUsed ? { [legacyPeriod]: { date: legacyDate, amount: benefit.amount } } : {},
+    });
+  }
+
+  if (benefit.validPeriodStart !== current.start || benefit.validPeriodEnd !== current.end) {
+    patch["Valid Period Start"] = current.start;
+    patch["Valid Period End"] = current.end;
+    patch.Used = false;
+
+    if (benefit.usageHistory) {
+      const yearStart = `${today.slice(0, 4)}-01-01`;
+      const { redemptions } = benefit.usageHistory;
+      for (const [period, redemption] of Object.entries(redemptions)) {
+        if (redemption.date < yearStart) delete redemptions[period];
+      }
+      patch[USAGE_HISTORY_HEADER] = JSON.stringify(benefit.usageHistory);
+    }
+  }
+  return patch;
+}
+
 async function listBenefits(): Promise<BenefitRecord[]> {
   try {
     const rows = await readTableByName(BENEFITS_SHEET);
-    const benefits = rows
-      .map((r) => normalizeBenefit(r))
-      .filter((benefit) => benefit.id && benefit.name);
-
-    // Auto-refresh valid periods and used status
+    const benefits = rows.map(normalizeBenefit).filter((benefit) => benefit.id && benefit.name);
     const today = new Date().toISOString().slice(0, 10);
-    const updates: Array<{ id: string; patch: SheetRowObject }> = [];
 
-    for (const benefit of benefits) {
-      if (!benefit.startDate) continue;
-
-      const currentPeriod = calculateValidPeriod(
-        benefit.startDate,
-        benefit.cadenceType,
-        benefit.cadenceIntervalDays,
-        today,
-      );
-
-      // If the stored period doesn't match the current period, reset used and update period
-      if (
-        benefit.validPeriodStart !== currentPeriod.start ||
-        benefit.validPeriodEnd !== currentPeriod.end
-      ) {
-        const patch: SheetRowObject = {
-          "Valid Period Start": currentPeriod.start,
-          "Valid Period End": currentPeriod.end,
-          Used: false,
-        };
-        updates.push({ id: benefit.id, patch });
-      }
-    }
-
-    // Apply updates
-    for (const update of updates) {
+    // Persist the old used state together with the reset so a failed write can be retried.
+    for (const [index, benefit] of benefits.entries()) {
+      if (Object.keys(refreshBenefitPeriod(benefit, today)).length === 0) continue;
       try {
-        await updateRowByIdInSheet(BENEFITS_SHEET, update.id, update.patch);
+        const updated = await updateRowByIdInSheet(
+          BENEFITS_SHEET,
+          benefit.id,
+          (row) => refreshBenefitPeriod(normalizeBenefit(row), today),
+          USAGE_HISTORY_HEADER,
+        );
+        benefits[index] = normalizeBenefit(updated);
       } catch (error) {
-        console.error(`Failed to update benefit ${update.id}`, error);
+        console.error(`Failed to update benefit ${benefit.id}`, error);
       }
     }
-
-    // Re-read to get updated values
-    if (updates.length > 0) {
-      const updatedRows = await readTableByName(BENEFITS_SHEET);
-      return updatedRows
-        .map((r) => normalizeBenefit(r))
-        .filter((benefit) => benefit.id && benefit.name);
-    }
-
     return benefits;
   } catch (error) {
     console.error("Failed to read benefits", error);
@@ -368,11 +380,38 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     if (!validation.ok) return res.status(400).json({ error: validation.error });
 
     try {
-      const updated = await updateRowByIdInSheet(BENEFITS_SHEET, validation.id, validation.patch);
+      const today = new Date().toISOString().slice(0, 10);
+      const updated = await updateRowByIdInSheet(
+        BENEFITS_SHEET,
+        validation.id,
+        (row) => {
+          const periodPatch = refreshBenefitPeriod(normalizeBenefit(row), today);
+          const patch = { ...periodPatch, ...validation.patch };
+          if (validation.patch.Used === undefined) return patch;
+
+          const benefit = normalizeBenefit({ ...row, ...patch });
+          if (!benefit.usageHistory || today < benefit.validPeriodStart || today > benefit.validPeriodEnd) {
+            throw new Error("inactive_period");
+          }
+
+          const { redemptions } = benefit.usageHistory;
+          if (benefit.used) {
+            redemptions[benefit.validPeriodStart] ??= { date: today, amount: benefit.amount };
+          } else {
+            delete redemptions[benefit.validPeriodStart];
+          }
+          patch[USAGE_HISTORY_HEADER] = JSON.stringify(benefit.usageHistory);
+          return patch;
+        },
+        USAGE_HISTORY_HEADER,
+      );
       return res.status(200).json(normalizeBenefit(updated));
     } catch (error) {
       if (error instanceof Error && error.message === "not_found") {
         return res.status(404).json({ error: "not_found" });
+      }
+      if (error instanceof Error && error.message === "inactive_period") {
+        return res.status(409).json({ error: "inactive_period" });
       }
       console.error("Failed to update benefit", error);
       return res.status(500).json({ error: "update_failed" });

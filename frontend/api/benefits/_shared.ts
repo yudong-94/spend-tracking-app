@@ -3,6 +3,13 @@ export const BENEFITS_SHEET =
 
 export type CadenceType = "weekly" | "monthly" | "quarterly" | "semi-annual" | "yearly" | "custom";
 
+export const USAGE_HISTORY_HEADER = "Usage History";
+
+export type UsageHistory = {
+  trackedFrom: string;
+  redemptions: Record<string, { date: string; amount: number }>;
+};
+
 export type BenefitRecord = {
   id: string;
   name: string;
@@ -13,6 +20,7 @@ export type BenefitRecord = {
   validPeriodStart: string;
   validPeriodEnd: string;
   used: boolean;
+  usageHistory?: UsageHistory;
   creditCard?: string;
   createdAt?: string;
   updatedAt?: string;
@@ -47,6 +55,19 @@ const parseBoolean = (value: unknown): boolean => {
   return false;
 };
 
+function parseUsageHistory(value: unknown): UsageHistory | undefined {
+  if (typeof value !== "string" || !value) return undefined;
+  try {
+    const parsed = JSON.parse(value);
+    if (parsed?.trackedFrom && parsed.redemptions && typeof parsed.redemptions === "object") {
+      return parsed;
+    }
+  } catch {
+    // Blank and invalid history cells can be initialized from the benefit's stored state.
+  }
+  return undefined;
+}
+
 export const normalizeBenefit = (raw: Record<string, unknown>): BenefitRecord => {
   const get = (k: string) =>
     raw[k] ?? raw[k.toLowerCase()] ?? raw[k.toUpperCase()] ?? raw[k.replace(/\s+/g, "")];
@@ -69,6 +90,7 @@ export const normalizeBenefit = (raw: Record<string, unknown>): BenefitRecord =>
     validPeriodStart: toIsoDate(get("Valid Period Start")),
     validPeriodEnd: toIsoDate(get("Valid Period End")),
     used: parseBoolean(get("Used")),
+    usageHistory: parseUsageHistory(get(USAGE_HISTORY_HEADER)),
     creditCard: creditCardValue || undefined,
     createdAt: String(get("Created At") ?? "") || undefined,
     updatedAt: String(get("Updated At") ?? "") || undefined,
